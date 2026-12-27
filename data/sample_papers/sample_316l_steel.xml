@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<article xmlns:xlink="http://www.w3.org/1999/xlink">
+  <front>
+    <journal-meta>
+      <journal-title-group>
+        <journal-title>Sample Metallurgy Letters</journal-title>
+      </journal-title-group>
+    </journal-meta>
+    <article-meta>
+      <article-id pub-id-type="doi">10.9999/sample.steel.316l.001</article-id>
+      <title-group>
+        <article-title>Microstructure and Tensile Properties of Solution-Annealed 316L Austenitic Stainless Steel</article-title>
+      </title-group>
+      <pub-date>
+        <year>2025</year>
+      </pub-date>
+      <abstract>
+        <p>Hot-rolled 316L austenitic stainless steel (Fe-17.1Cr-11.8Ni-2.1Mo-1.4Mn-0.02C wt.%) was solution annealed at 1050 C for 60 min followed by water quenching. At room temperature (25 C, strain rate 1e-3 s^-1), the annealed steel exhibited a yield strength of 310 MPa, an ultimate tensile strength of 620 MPa, and a total elongation of 48%. High work-hardening capability and uniform ductility were attributed to single-phase equiaxed austenite grains with abundant annealing twins and planar dislocation slip.</p>
+      </abstract>
+    </article-meta>
+  </front>
+  <body>
+    <sec id="sec1">
+      <title>1. Introduction</title>
+      <p>Austenitic stainless steels such as AISI 316L are widely used in structural, chemical, and energy applications due to their balanced strength, ductility, and corrosion resistance.</p>
+    </sec>
+    <sec id="sec2">
+      <title>2. Materials and Experimental Procedures</title>
+      <p>Commercial AISI 316L austenitic stainless steel plates were hot rolled to 6 mm thickness and solution annealed at 1050 C for 60 min, followed by water quenching. Uniaxial tensile tests were performed at 25 C at an initial strain rate of 1e-3 s^-1.</p>
+      <table-wrap id="tab1">
+        <label>Table 1</label>
+        <caption><p>Chemical composition of the investigated 316L austenitic stainless steel (wt.%).</p></caption>
+        <table>
+          <thead>
+            <tr><th>Alloy</th><th>C</th><th>Cr</th><th>Ni</th><th>Mo</th><th>Mn</th><th>Fe</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>316L</td><td>0.02</td><td>17.1</td><td>11.8</td><td>2.1</td><td>1.4</td><td>Balance</td></tr>
+          </tbody>
+        </table>
+      </table-wrap>
+    </sec>
+    <sec id="sec3">
+      <title>3. Results and Discussion</title>
+      <p>As summarized in Table 2, solution-annealed 316L austenitic stainless steel achieved a yield strength of 310 MPa, ultimate tensile strength of 620 MPa, total elongation of 48%, and Vickers microhardness of 175 HV. The high uniform elongation is attributed to the low stacking-fault energy of the austenite matrix, which promotes annealing twins and sustained work hardening during tensile deformation.</p>
+      <table-wrap id="tab2">
+        <label>Table 2</label>
+        <caption><p>Room-temperature tensile properties and hardness of solution-annealed 316L steel.</p></caption>
+        <table>
+          <thead>
+            <tr><th>Material</th><th>Condition</th><th>YS (MPa)</th><th>UTS (MPa)</th><th>Elongation (%)</th><th>Hardness (HV)</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>316L</td><td>Hot rolled + 1050 C / 60 min WQ</td><td>310</td><td>620</td><td>48</td><td>175</td></tr>
+          </tbody>
+        </table>
+      </table-wrap>
+      <fig id="fig1">
+        <label>Fig. 1</label>
+        <caption><p>EBSD inverse pole figure (IPF) map showing equiaxed austenite grains and annealing twins in solution-annealed 316L stainless steel.</p></caption>
+        <graphic xlink:href="https://example.org/sample_316l_fig1.jpg"/>
+      </fig>
+    </sec>
+  </body>
+</article>
