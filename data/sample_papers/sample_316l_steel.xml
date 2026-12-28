@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<article xmlns:xlink="http://www.w3.org/1999/xlink">
+  <front>
+    <article-meta>
+      <article-id pub-id-type="doi">10.9999/sample.steel.316l.001</article-id>
+      <title-group>
+        <article-title>Microstructure and Tensile Properties of Solution-Annealed 316L Austenitic Stainless Steel</article-title>
+      </title-group>
+      <abstract>
+        <p>Hot-rolled 316L austenitic stainless steel (Fe-17.2Cr-11.8Ni-2.1Mo-1.4Mn-0.02C wt.%) was solution annealed at 1050 C for 30 min followed by water quenching. Room-temperature uniaxial tensile tests at a strain rate of 1e-3 s^-1 yielded a yield strength of 310 MPa, ultimate tensile strength of 620 MPa, and total elongation of 48%. Solution annealing dissolved delta-ferrite stringers and promoted equiaxed recrystallized austenite grains, enhancing uniform ductility.</p>
+      </abstract>
+    </article-meta>
+  </front>
+  <body>
+    <sec id="s1">
+      <title>1. Introduction</title>
+      <p>Austenitic 316L stainless steel is widely used in structural and corrosive environments due to its balanced strength and ductility.</p>
+    </sec>
+    <sec id="s2">
+      <title>2. Experimental Procedures</title>
+      <p>Commercial 316L plates with nominal composition Fe-17.2Cr-11.8Ni-2.1Mo-1.4Mn-0.02C (wt.%) were hot rolled at 1150 C and solution annealed at 1050 C for 30 min, then water quenched. Dog-bone specimens were tested in tension at room temperature (25 C) at a strain rate of 1e-3 s^-1.</p>
+    </sec>
+    <sec id="s3">
+      <title>3. Results and Discussion</title>
+      <p>The solution-annealed 316L stainless steel exhibited a yield strength of 310 MPa, an ultimate tensile strength of 620 MPa, and an elongation to fracture of 48%. Recrystallization during the 1050 C annealing step relieved prior hot-rolling dislocation density and produced twin-containing equiaxed austenite grains, which directly increased tensile ductility while maintaining high work-hardening capacity.</p>
+      <fig id="f1">
+        <label>Fig. 1</label>
+        <caption>
+          <p>EBSD inverse pole figure map showing equiaxed recrystallized austenite grains in 316L stainless steel after solution annealing at 1050 C for 30 min.</p>
+        </caption>
+        <graphic xlink:href="https://example.org/sample_316l_fig1.jpg"/>
+      </fig>
+    </sec>
+  </body>
+</article>

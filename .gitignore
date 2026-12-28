@@ -1,0 +1,16 @@
+# Python bytecode & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Local secrets & runtime outputs
+.env
+output/
+*.log
+.pytest_cache/
+.mypy_cache/
+.DS_Store
+Thumbs.db
