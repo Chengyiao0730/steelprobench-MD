@@ -1,6 +1,0 @@
-# Core dependencies for the V2 Multi-Agent Steel Literature Extraction Framework
-openai>=1.60.0
-langgraph>=0.3.0
-lxml>=5.0.0
-tqdm>=4.66.0
-Pillow>=10.0.0
