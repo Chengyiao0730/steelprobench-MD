@@ -6,7 +6,7 @@ Supports both Elsevier Full-Text XML (<ce:figure>/<objects>) and JATS/NLM/PMC
 open-access XML (<fig>/<graphic>).
 
 Configuration is loaded from environment variables (or passed via ``settings``
-when invoked programmatically by the v2 extraction pipeline):
+when invoked programmatically by the extraction pipeline):
   - ELSEVIER_API_KEY: Optional API key for Elsevier ScienceDirect figure endpoints
   - ELSEVIER_INSTITUTION_TOKEN: Optional Elsevier institutional token
 """

@@ -1,9 +1,9 @@
-"""Concurrent per-paper multi-source figure downloader for v2.
+"""Concurrent per-paper multi-source figure downloader with adaptive host pacing.
 
-Reuses the proven XML parsing and JPEG conversion helpers from root ``xmldimg.py``
-while downloading multiple figures of the same article concurrently and applying
-adaptive pacing (fast for public CDNs like PMC S3 / J-STAGE / PLOS; polite for
-Elsevier / Springer).
+Uses the XML parsing and JPEG conversion helpers in root ``xmldimg.py`` while
+downloading multiple figures from one article concurrently and applying polite
+per-host pacing (fast for public CDNs such as PMC S3 / J-STAGE / PLOS; paced
+for subscription publishers such as Elsevier and Springer).
 """
 
 from __future__ import annotations
@@ -67,7 +67,7 @@ def process_paper_parallel(
     *,
     settings: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Extract captions and download images concurrently with identical output contract."""
+    """Extract captions and download figures concurrently for one XML article."""
     settings = dict(settings or {})
     xml_path = Path(xml_path)
     output_root = Path(output_dir)
@@ -173,7 +173,7 @@ def process_paper_parallel(
             indexed_rows.append(handle_one(item))
     else:
         workers = min(per_paper_workers, len(figures))
-        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="v2-fig-item") as pool:
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="fig-item") as pool:
             futs = [pool.submit(handle_one, item) for item in enumerate(figures)]
             for fut in as_completed(futs):
                 indexed_rows.append(fut.result())

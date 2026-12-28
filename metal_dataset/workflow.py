@@ -1,15 +1,33 @@
-"""Resumable article and record processing on top of LangGraph."""
+"""Resumable parallel multi-agent extraction workflow on top of LangGraph.
+
+Key pipeline stages and guarantees:
+  1. Concurrent XML-to-JSON conversion and deterministic steel pre-screening.
+  2. Agent 1 (``main_agent``) base extraction followed by immediate deterministic
+     pruning of records missing required mechanical/composition fields.
+  3. Lazy post-Agent-1 figure downloading (parallel per paper, skipped for
+     screened-out articles) executed concurrently with Agent 2.
+  4. Parallel fan-out of Agent 2 (``principle_analyst``) and Agent 3
+     (``image_analyst``), joining into Agent 4 (``source_verifier``).
+  5. Verification-guided semantic repair loop:
+     - Non-retryable issues (``retryable=False``) bypass automated repair and
+       route directly to ``manual_review``.
+     - Retryable issues route back to the earliest required stage with full
+       structured ``repair_feedback`` error descriptions.
+"""
 
 from __future__ import annotations
 
 import json
 import re
+import sys
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from copy import deepcopy
 from pathlib import Path
 from queue import Empty, Queue
 from threading import BoundedSemaphore, Lock, Thread
 from typing import Any
+
+from tqdm import tqdm
 
 from metal_dataset.contracts import (
     AgentCallbacks,
@@ -29,13 +47,13 @@ from metal_dataset.record_schema import (
     normalize_record_shape,
 )
 from metal_dataset.scope_filter import filter_steel_records
-from metal_dataset.xml_ingest import iter_xml_article_batches
+from metal_dataset.xml_ingest import download_article_figures, iter_xml_article_batches
 
 
 _PROGRESS_LOCK = Lock()
 
-# Agent 4 issue taxonomy.  These values are persisted and therefore must stay
-# stable and English-only so that repair routing remains deterministic.
+# Agent 4 issue taxonomy. Values are persisted and therefore stay stable and
+# English-only so repair routing remains deterministic.
 _ISSUE_CATEGORY_TO_STAGE = {
     "BASE_EXTRACTION_ERROR": ("base_extraction", "main_agent"),
     "PRINCIPLE_EXTRACTION_ERROR": ("principle_analysis", "principle_analyst"),
@@ -72,17 +90,11 @@ def _normalize_verification_issues(value: Any) -> list[dict[str, Any]]:
         if not isinstance(raw, dict):
             continue
         category = str(raw.get("major_category") or "").strip().upper()
-        # Accept the legacy field name during migration, but persist only the
-        # new English taxonomy.
         if category not in _ISSUE_CATEGORY_TO_STAGE:
             category = str(raw.get("category") or "").strip().upper()
         if category not in _ISSUE_CATEGORY_TO_STAGE:
             continue
-        default_stage, default_agent = _ISSUE_CATEGORY_TO_STAGE[category]
-        # The major category is authoritative: routing cannot be redirected
-        # to an unrelated extractor by an inconsistent model field.
-        stage = default_stage
-        agent = default_agent
+        stage, agent = _ISSUE_CATEGORY_TO_STAGE[category]
         fields = raw.get("affected_fields")
         if not isinstance(fields, list):
             fields = []
@@ -109,11 +121,7 @@ def _normalize_verification_issues(value: Any) -> list[dict[str, Any]]:
 
 
 def _has_non_retryable_issue(issues: list[dict[str, Any]]) -> bool:
-    """Return True if any verification issue is explicitly marked non-retryable.
-
-    Per the workflow policy, any non-retryable issue bypasses automated repair
-    and routes the record directly to manual review.
-    """
+    """Return True if any verification issue is explicitly marked non-retryable."""
     return any(
         isinstance(issue, dict) and not _parse_retryable(issue.get("retryable", True))
         for issue in issues
@@ -147,7 +155,7 @@ def _build_repair_feedback(
     record_id: str,
     previous_record: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Build structured verification error feedback to attach to repair requests."""
+    """Build structured verification error feedback attached to repair requests."""
     if not issues:
         return None
     compact_issues: list[dict[str, Any]] = []
@@ -199,9 +207,7 @@ def _build_repair_feedback(
     return feedback
 
 
-def _attach_repair_feedback(
-    payload: dict[str, Any], repair_feedback: Any
-) -> dict[str, Any]:
+def _attach_repair_feedback(payload: dict[str, Any], repair_feedback: Any) -> dict[str, Any]:
     """Inject verification error feedback into both instructions and top-level payload."""
     if not isinstance(repair_feedback, dict) or not repair_feedback.get("issues"):
         return payload
@@ -234,7 +240,7 @@ def _progress(
 
 
 def build_base_extraction_graph(callbacks: AgentCallbacks):
-    """Extract the fixed composition-object records once from one complete article."""
+    """Build the article-wide base-record extraction graph (Agent 1)."""
     StateGraph, START, END = _langgraph_api()
 
     def extract_base_records(state: dict[str, Any]) -> dict[str, Any]:
@@ -277,9 +283,25 @@ def _stage_payload(state: dict[str, Any], stage: str) -> dict[str, Any]:
         "instructions": deepcopy(state["instructions"][stage]),
     }
     # Carry verification error feedback for repair stages, but never for Agent 4
-    # so source verification stays independent.
+    # so source verification remains independent.
     if stage != "source_verification":
         _attach_repair_feedback(payload, state.get("repair_feedback"))
+    return payload
+
+
+def _image_stage_payload(state: dict[str, Any]) -> dict[str, Any]:
+    """Keep image association compact and grounded in supplied captions."""
+    payload = {
+        "article_id": state["article_id"],
+        "source_file": state["relative_path"],
+        "base_records": deepcopy(state["base_records"]),
+        "base_record": deepcopy(state["base_record"]),
+        "complete_entry": deepcopy(state.get("complete_entry", state["base_record"])),
+        "figure_candidates": deepcopy(state.get("figure_candidates", [])),
+        "record_id": state["record_id"],
+        "instructions": deepcopy(state["instructions"]["image_analysis"]),
+    }
+    _attach_repair_feedback(payload, state.get("repair_feedback"))
     return payload
 
 
@@ -310,7 +332,7 @@ def _run_checkpointed_agent(
     database.mark_stage_running(state["state_path"], state["record_id"], stage_name)
     try:
         result = as_agent_result(callbacks[callback_name](payload), callback_name)
-    except Exception as exc:  # Keep a failed stage isolated to this record.
+    except Exception as exc:
         error = _safe_error(exc)
         database.save_stage_error(state["state_path"], state["record_id"], stage_name, error)
         _progress(
@@ -323,14 +345,12 @@ def _run_checkpointed_agent(
         return None, error
 
     database.save_stage_result(state["state_path"], state["record_id"], stage_name, result)
-    _progress(
-        state["article_id"], stage_name, "completed", record_id=state["record_id"]
-    )
+    _progress(state["article_id"], stage_name, "completed", record_id=state["record_id"])
     return result, None
 
 
 def build_principle_graph(callbacks: AgentCallbacks, database: FileDatabase):
-    """Build the independent per-record research-principle graph."""
+    """Build the independent per-record research-principle graph (Agent 2)."""
     StateGraph, START, END = _langgraph_api()
 
     def principle_analysis(state: dict[str, Any]) -> dict[str, Any]:
@@ -369,20 +389,48 @@ def build_principle_graph(callbacks: AgentCallbacks, database: FileDatabase):
     return builder.compile()
 
 
+def build_image_analysis_graph(callbacks: AgentCallbacks, database: FileDatabase):
+    """Build the caption-based structural/phase figure association graph (Agent 3)."""
+    StateGraph, START, END = _langgraph_api()
+
+    def image_analysis(state: dict[str, Any]) -> dict[str, Any]:
+        result, error = _run_checkpointed_agent(
+            callbacks,
+            database,
+            state,
+            stage_name="image_analysis",
+            callback_name="image_analyst",
+            payload=_image_stage_payload(state),
+        )
+        figure_ids = result.get("figure_ids", []) if isinstance(result, dict) else []
+        if not isinstance(figure_ids, list) or not all(
+            isinstance(value, str) for value in figure_ids
+        ):
+            error = _safe_error(ValueError("image_analyst must return a figure_ids string array."))
+            database.save_stage_error(
+                state["state_path"], state["record_id"], "image_analysis", error
+            )
+            figure_ids = []
+        return {"figure_ids": figure_ids, "image_analysis_error": error}
+
+    builder = StateGraph(RecordState, output_schema=FigureStageOutput)
+    builder.add_node("image_analysis", image_analysis)
+    builder.add_edge(START, "image_analysis")
+    builder.add_edge("image_analysis", END)
+    return builder.compile()
+
+
 def build_verification_graph(callbacks: AgentCallbacks, database: FileDatabase):
-    """Build the independent per-record source-verification graph."""
+    """Build the independent per-record source-verification graph (Agent 4)."""
     StateGraph, START, END = _langgraph_api()
 
     def verify_source(state: dict[str, Any]) -> dict[str, Any]:
         verification_state = deepcopy(state)
         verification_entry = normalize_record_shape(
-            deepcopy(
-            state.get("complete_entry", state.get("base_record", {}))
-            )
+            deepcopy(state.get("complete_entry", state.get("base_record", {})))
         )
         # Agent 4 verifies figure associations from captions and record context
-        # only.  It never receives image pixels; retaining this metadata lets it
-        # detect a wrong figure/sample association without multimodal inference.
+        # only, without receiving image pixels.
         images = verification_entry.get("structural_phase_images")
         if isinstance(images, list):
             verification_state["figure_review_context"] = [
@@ -414,53 +462,6 @@ def build_verification_graph(callbacks: AgentCallbacks, database: FileDatabase):
     return builder.compile()
 
 
-def build_image_analysis_graph(callbacks: AgentCallbacks, database: FileDatabase):
-    """Select eligible structural/phase figures for one target record."""
-    StateGraph, START, END = _langgraph_api()
-
-    def image_analysis(state: dict[str, Any]) -> dict[str, Any]:
-        result, error = _run_checkpointed_agent(
-            callbacks,
-            database,
-            state,
-            stage_name="image_analysis",
-            callback_name="image_analyst",
-            payload=_image_stage_payload(state),
-        )
-        figure_ids = result.get("figure_ids", []) if isinstance(result, dict) else []
-        if not isinstance(figure_ids, list) or not all(
-            isinstance(value, str) for value in figure_ids
-        ):
-            error = _safe_error(ValueError("image_analyst must return a figure_ids string array."))
-            database.save_stage_error(
-                state["state_path"], state["record_id"], "image_analysis", error
-            )
-            figure_ids = []
-        return {"figure_ids": figure_ids, "image_analysis_error": error}
-
-    builder = StateGraph(RecordState, output_schema=FigureStageOutput)
-    builder.add_node("image_analysis", image_analysis)
-    builder.add_edge(START, "image_analysis")
-    builder.add_edge("image_analysis", END)
-    return builder.compile()
-
-
-def _image_stage_payload(state: dict[str, Any]) -> dict[str, Any]:
-    """Keep image association compact and grounded in supplied captions."""
-    payload = {
-        "article_id": state["article_id"],
-        "source_file": state["relative_path"],
-        "base_records": deepcopy(state["base_records"]),
-        "base_record": deepcopy(state["base_record"]),
-        "complete_entry": deepcopy(state.get("complete_entry", state["base_record"])),
-        "figure_candidates": deepcopy(state.get("figure_candidates", [])),
-        "record_id": state["record_id"],
-        "instructions": deepcopy(state["instructions"]["image_analysis"]),
-    }
-    _attach_repair_feedback(payload, state.get("repair_feedback"))
-    return payload
-
-
 def run_directory(
     callbacks: AgentCallbacks,
     input_dir: str | Path,
@@ -471,22 +472,23 @@ def run_directory(
     principle_concurrency: int | None = None,
     image_concurrency: int | None = None,
     verification_concurrency: int | None = None,
-    downstream_concurrency: int | None = None,
     xml_converter_script: str | Path | None = None,
     figure_settings: dict[str, Any] | None = None,
-    xml_preparation_concurrency: int = 4,
+    xml_preparation_concurrency: int = 8,
+    figure_download_concurrency: int = 6,
     xml_startup_batch_size: int = 1,
     batch_size: int = 16,
-    failed_article_policy: str = "retry",
+    failed_article_policy: str = "skip",
     screening_enabled: bool = True,
     strict_steel_scope: bool = True,
     repair_enabled: bool = True,
     max_repair_rounds: int = 2,
-    repair_base_concurrency: int = 1,
-    repair_principle_concurrency: int = 1,
-    repair_image_concurrency: int = 1,
+    repair_base_concurrency: int = 2,
+    repair_principle_concurrency: int = 2,
+    repair_image_concurrency: int = 2,
+    show_progress: bool = True,
 ) -> list[dict[str, Any]]:
-    """Run a resumable article/record pipeline with independent worker pools."""
+    """Run the resumable parallel article/record extraction pipeline."""
     source = Path(input_dir).expanduser().resolve()
     database_path = Path(database_dir).expanduser().resolve()
     if source == database_path:
@@ -494,22 +496,12 @@ def run_directory(
     failed_article_policy = str(failed_article_policy).strip().casefold()
     if failed_article_policy not in {"skip", "retry"}:
         raise ValueError("failed_article_policy must be either 'skip' or 'retry'.")
+
     base_workers = max_concurrency if base_concurrency is None else base_concurrency
-    legacy_downstream = downstream_concurrency
-    principle_workers = (
-        principle_concurrency
-        if principle_concurrency is not None
-        else legacy_downstream if legacy_downstream is not None else max_concurrency
-    )
-    image_workers = (
-        image_concurrency
-        if image_concurrency is not None
-        else legacy_downstream if legacy_downstream is not None else max_concurrency
-    )
+    principle_workers = max_concurrency if principle_concurrency is None else principle_concurrency
+    image_workers = max_concurrency if image_concurrency is None else image_concurrency
     verification_workers = (
-        verification_concurrency
-        if verification_concurrency is not None
-        else legacy_downstream if legacy_downstream is not None else max_concurrency
+        max_concurrency if verification_concurrency is None else verification_concurrency
     )
     if min(
         max_concurrency,
@@ -518,6 +510,7 @@ def run_directory(
         image_workers,
         verification_workers,
         xml_preparation_concurrency,
+        figure_download_concurrency,
         xml_startup_batch_size,
         batch_size,
         max_repair_rounds if repair_enabled else 1,
@@ -545,19 +538,274 @@ def run_directory(
     )
 
     base_futures: dict[Future[Any], dict[str, Any]] = {}
+    figure_download_futures: dict[Future[Any], dict[str, Any]] = {}
     repair_base_futures: dict[Future[Any], dict[str, Any]] = {}
     principle_futures: dict[Future[Any], dict[str, Any]] = {}
     image_futures: dict[Future[Any], dict[str, Any]] = {}
     verification_futures: dict[Future[Any], dict[str, Any]] = {}
     article_trackers: dict[str, dict[str, Any]] = {}
     finished_article_paths: set[str] = set()
-    finished_count = 0
+    status_counts = {"ok": 0, "skip": 0, "fail": 0}
     article_slots = BoundedSemaphore(max(1, batch_size))
+    progress_bar = tqdm(
+        ascii=" #",
+        total=total_articles,
+        desc="extraction",
+        unit="article",
+        file=sys.stdout,
+        dynamic_ncols=True,
+        bar_format="{desc}: {percentage:3.0f}%|{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}{postfix}]\n",
+        disable=not show_progress,
+    )
+
+    def eligible_figures(job: dict[str, Any]) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for figure in job.get("figures", []):
+            if not isinstance(figure, dict):
+                continue
+            caption = str(figure.get("caption") or "").strip()
+            path_text = str(figure.get("image_path") or "").strip()
+            if (
+                not caption
+                or not path_text
+                or not figure.get("caption_valid")
+                or not figure.get("image_valid")
+            ):
+                continue
+            path = Path(path_text)
+            try:
+                with path.open("rb") as stream:
+                    valid_jpeg = stream.read(3) == b"\xff\xd8\xff"
+            except OSError:
+                valid_jpeg = False
+            if valid_jpeg:
+                rows.append({
+                    "figure_id": str(figure.get("figure_id") or figure.get("locator") or ""),
+                    "figure": str(figure.get("figure") or ""),
+                    "caption": caption,
+                    "image_path": str(path.resolve()),
+                })
+        return rows
+
+    def apply_selected_figures(context: dict[str, Any]) -> None:
+        candidates = context.get("figure_candidates", [])
+        figure_ids = context.get("selected_figure_ids", [])
+        by_id = {
+            str(candidate["figure_id"]): candidate
+            for candidate in candidates
+            if isinstance(candidate, dict) and candidate.get("figure_id")
+        }
+        selected: list[dict[str, Any]] = []
+        if isinstance(figure_ids, list):
+            for figure_id in figure_ids:
+                candidate = by_id.get(str(figure_id))
+                if candidate is not None:
+                    selected.append({
+                        "figure_id": candidate["figure_id"],
+                        "figure": candidate.get("figure", ""),
+                        "caption": candidate.get("caption", ""),
+                        "image_path": candidate["image_path"],
+                    })
+        entry = normalize_record_shape(context["complete_entry"])
+        entry["structural_phase_images"] = selected
+        context["complete_entry"] = entry
+
+    def submit_verification(context: dict[str, Any]) -> None:
+        apply_selected_figures(context)
+        stage_state = deepcopy(context["initial_state"])
+        stage_state["complete_entry"] = deepcopy(context["complete_entry"])
+        stage_state["principle_error"] = context.get("principle_error")
+        if context.get("repair_round"):
+            stage_state["force_stage"] = "source_verification"
+        future = verification_pool.submit(verification_graph.invoke, stage_state)
+        verification_futures[future] = context
+
+    def maybe_submit_verification(context: dict[str, Any]) -> None:
+        if context.get("principle_done") and context.get("image_done"):
+            submit_verification(context)
+
+    def submit_image_analysis(
+        context: dict[str, Any], *, force: bool = False, repair: bool = False
+    ) -> None:
+        candidates = context.get("figure_candidates", [])
+        if not candidates:
+            database.save_stage_result(
+                context["job"]["state_path"],
+                context["record_id"],
+                "image_analysis",
+                {"figure_ids": []},
+            )
+            context["selected_figure_ids"] = []
+            context["image_done"] = True
+            maybe_submit_verification(context)
+            return
+        stage = database.get_stage(
+            context["job"]["state_path"], context["record_id"], "image_analysis"
+        )
+        if stage and stage.get("status") == "completed" and not force:
+            context["selected_figure_ids"] = stage.get("result", {}).get("figure_ids", [])
+            context["image_done"] = True
+            maybe_submit_verification(context)
+            return
+        stage_state = deepcopy(context["initial_state"])
+        stage_state["complete_entry"] = deepcopy(context["complete_entry"])
+        stage_state["figure_candidates"] = deepcopy(candidates)
+        if force:
+            stage_state["force_stage"] = "image_analysis"
+        if repair and context.get("repair_issues"):
+            repair_round = max(1, int(context.get("repair_round", 1)))
+            stage_state["repair_round"] = repair_round
+            stage_state["repair_issues"] = deepcopy(context["repair_issues"])
+            stage_state["repair_feedback"] = _build_repair_feedback(
+                context["repair_issues"],
+                repair_round=repair_round,
+                target_stage="image_analysis",
+                record_id=context["record_id"],
+                previous_record=context.get("complete_entry") or context.get("record_plan"),
+            )
+        pool = repair_image_pool if repair else image_pool
+        future = pool.submit(image_graph.invoke, stage_state)
+        image_futures[future] = context
+
+    def submit_principle_analysis(
+        context: dict[str, Any], *, force: bool = False, repair: bool = False
+    ) -> None:
+        if not force:
+            stage = database.get_stage(
+                context["job"]["state_path"], context["record_id"], "principle_analysis"
+            )
+            if stage and stage.get("status") == "completed":
+                context["complete_entry"] = _complete_entry(
+                    stage.get("result", {}), context["record_plan"], context["record_id"]
+                )
+                context["principle_error"] = None
+                context["principle_done"] = True
+                maybe_submit_verification(context)
+                return
+        stage_state = deepcopy(context["initial_state"])
+        stage_state["complete_entry"] = deepcopy(context["complete_entry"])
+        if force:
+            stage_state["force_stage"] = "principle_analysis"
+        if repair and context.get("repair_issues"):
+            repair_round = max(1, int(context.get("repair_round", 1)))
+            stage_state["repair_round"] = repair_round
+            stage_state["repair_issues"] = deepcopy(context["repair_issues"])
+            stage_state["repair_feedback"] = _build_repair_feedback(
+                context["repair_issues"],
+                repair_round=repair_round,
+                target_stage="principle_analysis",
+                record_id=context["record_id"],
+                previous_record=context.get("complete_entry") or context.get("record_plan"),
+            )
+        pool = repair_principle_pool if repair else principle_pool
+        future = pool.submit(principle_graph.invoke, stage_state)
+        principle_futures[future] = context
+
+    def ensure_figures_then_image(
+        context: dict[str, Any], *, force: bool = False, repair: bool = False
+    ) -> None:
+        job = context["job"]
+        tracker = article_trackers[job["relative_path"]]
+        if tracker["figures_ready"]:
+            context["figure_candidates"] = tracker["figure_candidates"]
+            submit_image_analysis(context, force=force, repair=repair)
+            return
+        tracker["waiting_for_figures"].append((context, force, repair))
+        if not tracker["figures_submitted"]:
+            tracker["figures_submitted"] = True
+            if xml_converter_script is None or job.get("figures_downloaded"):
+                tracker["figures_ready"] = True
+                tracker["figure_candidates"] = eligible_figures(job)
+                pending_waiters = list(tracker["waiting_for_figures"])
+                tracker["waiting_for_figures"].clear()
+                for ctx, f_flag, r_flag in pending_waiters:
+                    ctx["figure_candidates"] = tracker["figure_candidates"]
+                    submit_image_analysis(ctx, force=f_flag, repair=r_flag)
+            else:
+                fut = figure_pool.submit(
+                    download_article_figures,
+                    job["source_path"],
+                    job["relative_path"],
+                    database.figures_dir,
+                    figure_settings,
+                )
+                figure_download_futures[fut] = tracker
+
+    def update_article_progress(job: dict[str, Any], status: str) -> None:
+        relative_path = job["relative_path"]
+        if relative_path in finished_article_paths:
+            return
+        finished_article_paths.add(relative_path)
+        if status == "completed":
+            status_counts["ok"] += 1
+        elif status.startswith("screened_out"):
+            status_counts["skip"] += 1
+        else:
+            status_counts["fail"] += 1
+        progress_bar.set_postfix(
+            ok=status_counts["ok"],
+            skip=status_counts["skip"],
+            fail=status_counts["fail"],
+            last=status,
+            refresh=False,
+        )
+        progress_bar.update(1)
+        article_slots.release()
+
+    def finish_article(job: dict[str, Any], plan: dict[str, Any]) -> None:
+        relative_path = job["relative_path"]
+        tracker = article_trackers.get(relative_path)
+        if tracker is None or tracker.get("finished"):
+            return
+        if plan.get("scope_status"):
+            status = str(plan["scope_status"])
+            final_state = database.finish_article(job["state_path"], status)
+            tracker["finished"] = True
+            _progress(
+                job["article_id"],
+                "article",
+                status,
+                detail=f"rejected_records={plan.get('rejected_record_count', 0)}",
+            )
+            summaries.append(_summary(final_state))
+            update_article_progress(job, status)
+            return
+        duplicate_map = database.deduplicate_completed_records(job["state_path"])
+        if duplicate_map:
+            _progress(
+                job["article_id"],
+                "deduplication",
+                "completed",
+                detail=f"duplicates={len(duplicate_map)}",
+            )
+        state = database.load_state(job["state_path"])
+        records = state.get("records", {})
+        record_states = [records.get(row["record_id"], {}) for row in plan["records"]]
+        statuses = [str(row.get("status", "pending")) for row in record_states]
+        # Scope-exclusion warnings (non-steel rows dropped by the steel filter)
+        # are informational and do not keep an otherwise completed article partial.
+        blocking_warnings = [
+            w for w in (plan.get("validation_warnings") or [])
+            if "outside the allowed steel taxonomy" not in str(w)
+        ]
+        if blocking_warnings or "partial" in statuses or "pending" in statuses or "unqualified" in statuses:
+            status = "partial"
+        elif "manual_review" in statuses:
+            status = "manual_review"
+        elif all(value in {"qualified", "completed", "filtered_out", "deduplicated"} for value in statuses):
+            status = "completed"
+        else:
+            status = "partial"
+        final_state = database.finish_article(job["state_path"], status)
+        tracker["finished"] = True
+        _progress(job["article_id"], "article", status, detail=f"records={len(plan['records'])}")
+        summaries.append(_summary(final_state))
+        update_article_progress(job, status)
 
     def submit_repair_from_verification(
         context: dict[str, Any], issues: list[dict[str, Any]]
     ) -> bool:
-        """Route one unqualified record to its earliest required repair stage."""
+        """Schedule targeted repair with verification error descriptions when retryable."""
         if not repair_enabled:
             return False
         if _has_non_retryable_issue(issues):
@@ -607,20 +855,21 @@ def run_directory(
         context["principle_error"] = None
         context["image_analysis_error"] = None
         context["verification_error"] = None
+
         if start_stage == "base_extraction":
+            context["principle_done"] = False
+            context["image_done"] = False
             future = repair_base_pool.submit(_repair_base_record, context, base_graph)
             repair_base_futures[future] = context
         elif start_stage == "principle_analysis":
-            stage_state = deepcopy(context["initial_state"])
-            stage_state["complete_entry"] = deepcopy(context["complete_entry"])
-            stage_state["force_stage"] = "principle_analysis"
-            stage_state["repair_round"] = next_round
-            stage_state["repair_issues"] = deepcopy(normalized)
-            stage_state["repair_feedback"] = deepcopy(repair_feedback)
-            future = repair_principle_pool.submit(principle_graph.invoke, stage_state)
-            principle_futures[future] = context
+            context["principle_done"] = False
+            context["image_done"] = True
+            submit_principle_analysis(context, force=True, repair=True)
         else:
-            submit_image_analysis(context, force=True, repair=True)
+            context["principle_done"] = True
+            context["image_done"] = False
+            ensure_figures_then_image(context, force=True, repair=True)
+
         _progress(
             context["job"]["article_id"],
             "repair",
@@ -630,75 +879,12 @@ def run_directory(
         )
         return True
 
-    def update_article_progress(job: dict[str, Any], status: str) -> None:
-        nonlocal finished_count
-        relative_path = job["relative_path"]
-        if relative_path in finished_article_paths:
-            return
-        finished_article_paths.add(relative_path)
-        finished_count += 1
-        ratio = finished_count / max(total_articles, 1)
-        width = 24
-        filled = min(width, int(ratio * width))
-        bar = "#" * filled + "-" * (width - filled)
-        print(
-            f"[articles] {finished_count}/{total_articles} [{bar}] "
-            f"{ratio:.0%} article={job['article_id']} status={status}",
-            flush=True,
-        )
-        article_slots.release()
-
-    def finish_article(job: dict[str, Any], plan: dict[str, Any]) -> None:
-        relative_path = job["relative_path"]
-        tracker = article_trackers.get(relative_path)
-        if tracker is None or tracker.get("finished"):
-            return
-        if plan.get("scope_status"):
-            status = str(plan["scope_status"])
-            final_state = database.finish_article(job["state_path"], status)
-            tracker["finished"] = True
-            _progress(
-                job["article_id"],
-                "article",
-                status,
-                detail=f"rejected_records={plan.get('rejected_record_count', 0)}",
-            )
-            summaries.append(_summary(final_state))
-            update_article_progress(job, status)
-            return
-        duplicate_map = database.deduplicate_completed_records(job["state_path"])
-        if duplicate_map:
-            _progress(
-                job["article_id"],
-                "deduplication",
-                "completed",
-                detail=f"duplicates={len(duplicate_map)}",
-            )
-        state = database.load_state(job["state_path"])
-        records = state.get("records", {})
-        record_states = [records.get(row["record_id"], {}) for row in plan["records"]]
-        statuses = [str(row.get("status", "pending")) for row in record_states]
-        if plan.get("validation_warnings") or "partial" in statuses or "pending" in statuses or "unqualified" in statuses:
-            status = "partial"
-        elif "manual_review" in statuses:
-            status = "manual_review"
-        elif all(value in {"qualified", "completed", "filtered_out", "deduplicated"} for value in statuses):
-            status = "completed"
-        else:
-            status = "partial"
-        final_state = database.finish_article(job["state_path"], status)
-        tracker["finished"] = True
-        _progress(job["article_id"], "article", status, detail=f"records={len(plan['records'])}")
-        summaries.append(_summary(final_state))
-        update_article_progress(job, status)
-
     def finalize_record(
         context: dict[str, Any],
         verification: dict[str, Any],
         verification_error: dict[str, Any] | None,
     ) -> None:
         job = context["job"]
-        record_plan = context["record_plan"]
         record_id = context["record_id"]
         principle_error = context.get("principle_error")
         image_analysis_error = context.get("image_analysis_error")
@@ -757,28 +943,26 @@ def run_directory(
         normalized_verification = deepcopy(verification) if isinstance(verification, dict) else {}
         normalized_verification["status"] = "qualified" if review_passed else "unqualified"
         normalized_verification["issues"] = issues
-        result.update(
-            {
-                "schema_version": RECORD_SCHEMA_VERSION,
-                "article_id": job["article_id"],
-                "record_id": record_id,
-                "record_order": context["record_order"],
-                "record_status": record_status,
-                "source_verification": normalized_verification,
-                "manual_review_required": False,
-                "manual_review_reasons": [],
-                "repair_round": int(context.get("repair_round", 0)),
-                "repair_history": deepcopy(context.get("repair_history", [])),
-                "pending_repair_stage": None,
-                "rule_check": {
-                    "completed": True,
-                    "passed": review_passed,
-                    "warnings": warnings,
-                },
-                "errors": errors,
-                "filter_reasons": [],
-            }
-        )
+        result.update({
+            "schema_version": RECORD_SCHEMA_VERSION,
+            "article_id": job["article_id"],
+            "record_id": record_id,
+            "record_order": context["record_order"],
+            "record_status": record_status,
+            "source_verification": normalized_verification,
+            "manual_review_required": False,
+            "manual_review_reasons": [],
+            "repair_round": int(context.get("repair_round", 0)),
+            "repair_history": deepcopy(context.get("repair_history", [])),
+            "pending_repair_stage": None,
+            "rule_check": {
+                "completed": True,
+                "passed": review_passed,
+                "warnings": warnings,
+            },
+            "errors": errors,
+            "filter_reasons": [],
+        })
         result = normalize_final_record(result)
         filter_reasons = missing_record_requirements(result)
         if filter_reasons:
@@ -801,19 +985,16 @@ def run_directory(
                 "qualified" if review_passed else "unqualified"
             )
 
-        # Operational/API failures remain partial and are not routed through
-        # Agent 4's semantic repair loop.
         if errors:
             result["record_status"] = "partial"
             result["manual_review_required"] = True
             result["manual_review_reasons"] = manual_reasons or ["pipeline_stage_failed"]
             write_status = "partial"
 
-        # Non-retryable semantic issues bypass automated repair and go directly
-        # to manual review. Retryable issues are persisted in unqualified JSONL
-        # and routed to the target repair queue with full error descriptions.
         if write_status == "unqualified":
             if _has_non_retryable_issue(issues):
+                # Non-retryable verification defects bypass automated repair and
+                # route immediately to manual review.
                 warnings.append(
                     "Source review reported non-retryable issue(s); routed directly to manual review without automated repair."
                 )
@@ -846,8 +1027,11 @@ def run_directory(
                 repaired = submit_repair_from_verification(context, issues)
                 if repaired:
                     _progress(
-                        job["article_id"], "verification", "unqualified",
-                        record_id=record_id, detail="repair_scheduled",
+                        job["article_id"],
+                        "verification",
+                        "unqualified",
+                        record_id=record_id,
+                        detail="repair_scheduled",
                     )
                     return
                 result["record_status"] = "manual_review"
@@ -855,6 +1039,7 @@ def run_directory(
                 result["manual_review_reasons"] = list(dict.fromkeys(manual_reasons)) or ["unqualified_after_retry"]
                 result["pending_repair_stage"] = None
                 write_status = "manual_review"
+
         _progress(
             job["article_id"],
             "rule_check",
@@ -865,122 +1050,59 @@ def run_directory(
         database.save_record_result(
             job["state_path"], record_id, result, result["record_status"], errors
         )
-        _progress(
-            job["article_id"],
-            "write_jsonl",
-            write_status,
-            record_id=record_id,
-        )
+        _progress(job["article_id"], "write_jsonl", write_status, record_id=record_id)
 
         tracker = article_trackers[job["relative_path"]]
         tracker["pending"].discard(record_id)
         if not tracker["pending"]:
             finish_article(job, tracker["plan"])
 
-    def submit_verification(context: dict[str, Any]) -> None:
-        stage_state = deepcopy(context["initial_state"])
-        stage_state["complete_entry"] = deepcopy(context["complete_entry"])
-        stage_state["principle_error"] = context.get("principle_error")
-        if context.get("repair_round"):
-            stage_state["force_stage"] = "source_verification"
-        future = verification_pool.submit(verification_graph.invoke, stage_state)
-        verification_futures[future] = context
-
-    def attach_selected_figures(context: dict[str, Any], figure_ids: Any) -> None:
-        candidates = context.get("figure_candidates", [])
-        by_id = {
-            str(candidate["figure_id"]): candidate
-            for candidate in candidates
-            if isinstance(candidate, dict) and candidate.get("figure_id")
-        }
-        selected: list[dict[str, Any]] = []
-        if isinstance(figure_ids, list):
-            for figure_id in figure_ids:
-                candidate = by_id.get(str(figure_id))
-                if candidate is not None:
-                    selected.append(
-                        {
-                            "figure_id": candidate["figure_id"],
-                            "figure": candidate.get("figure", ""),
-                            "caption": candidate.get("caption", ""),
-                            "image_path": candidate["image_path"],
-                        }
-                    )
-        entry = normalize_record_shape(context["complete_entry"])
-        entry["structural_phase_images"] = selected
-        context["complete_entry"] = entry
-
-    def eligible_figures(job: dict[str, Any]) -> list[dict[str, Any]]:
-        rows: list[dict[str, Any]] = []
-        for figure in job.get("figures", []):
-            if not isinstance(figure, dict):
-                continue
-            caption = str(figure.get("caption") or "").strip()
-            path_text = str(figure.get("image_path") or "").strip()
-            if (
-                not caption
-                or not path_text
-                or not figure.get("caption_valid")
-                or not figure.get("image_valid")
-            ):
-                continue
-            path = Path(path_text)
-            try:
-                with path.open("rb") as stream:
-                    valid_jpeg = stream.read(3) == b"\xff\xd8\xff"
-            except OSError:
-                valid_jpeg = False
-            if valid_jpeg:
-                rows.append(
-                    {
-                        "figure_id": str(figure.get("figure_id") or figure.get("locator") or ""),
-                        "figure": str(figure.get("figure") or ""),
-                        "caption": caption,
-                        "image_path": str(path.resolve()),
-                    }
-                )
-        return rows
-
-    def submit_image_analysis(
-        context: dict[str, Any], *, force: bool = False, repair: bool = False
+    def save_early_filtered_record(
+        job: dict[str, Any],
+        record_plan: dict[str, Any],
+        order: int,
+        filter_reasons: list[str],
     ) -> None:
-        candidates = context["figure_candidates"]
-        if not candidates:
-            database.save_stage_result(
-                context["job"]["state_path"],
-                context["record_id"],
-                "image_analysis",
-                {"figure_ids": []},
-            )
-            attach_selected_figures(context, [])
-            submit_verification(context)
-            return
-        stage = database.get_stage(
-            context["job"]["state_path"], context["record_id"], "image_analysis"
+        """Prune records missing required fields immediately after Agent 1."""
+        record_id = record_plan["record_id"]
+        database.start_record(job["state_path"], record_id, record_plan, order)
+        result = normalize_final_record(record_plan)
+        result.update({
+            "schema_version": RECORD_SCHEMA_VERSION,
+            "article_id": job["article_id"],
+            "record_id": record_id,
+            "record_order": order,
+            "record_status": "filtered_out",
+            "source_verification": {
+                "status": "skipped_early_filter",
+                "summary": "Skipped downstream stages due to missing required base fields.",
+                "issues": [],
+            },
+            "manual_review_required": False,
+            "manual_review_reasons": [],
+            "repair_round": 0,
+            "repair_history": [],
+            "pending_repair_stage": None,
+            "rule_check": {
+                "completed": True,
+                "passed": False,
+                "warnings": [
+                    "Record was excluded early after base extraction because required data is missing: "
+                    + ", ".join(filter_reasons)
+                ],
+            },
+            "errors": [],
+            "filter_reasons": filter_reasons,
+        })
+        result = normalize_final_record(result)
+        database.save_record_result(job["state_path"], record_id, result, "filtered_out", [])
+        _progress(
+            job["article_id"],
+            "early_filter",
+            "filtered_out",
+            record_id=record_id,
+            detail=",".join(filter_reasons),
         )
-        if stage and stage.get("status") == "completed" and not force:
-            attach_selected_figures(context, stage.get("result", {}).get("figure_ids", []))
-            submit_verification(context)
-            return
-        stage_state = deepcopy(context["initial_state"])
-        stage_state["complete_entry"] = deepcopy(context["complete_entry"])
-        stage_state["figure_candidates"] = deepcopy(candidates)
-        if force:
-            stage_state["force_stage"] = "image_analysis"
-        if repair and context.get("repair_issues"):
-            stage_feedback = _build_repair_feedback(
-                context["repair_issues"],
-                repair_round=max(1, int(context.get("repair_round", 1))),
-                target_stage="image_analysis",
-                record_id=context["record_id"],
-                previous_record=context.get("complete_entry") or context.get("record_plan"),
-            )
-            stage_state["repair_round"] = max(1, int(context.get("repair_round", 1)))
-            stage_state["repair_issues"] = deepcopy(context["repair_issues"])
-            stage_state["repair_feedback"] = stage_feedback
-        pool = repair_image_pool if repair else image_pool
-        future = pool.submit(image_graph.invoke, stage_state)
-        image_futures[future] = context
 
     def schedule_record(
         job: dict[str, Any],
@@ -1033,6 +1155,13 @@ def run_directory(
             "verification_error": None,
             "source_verification": {},
         }
+        prev_result = previous.get("result") if isinstance(previous.get("result"), dict) else {}
+        prev_images = prev_result.get("structural_phase_images") if isinstance(prev_result, dict) else []
+        prev_fig_ids = [
+            str(item.get("figure_id"))
+            for item in (prev_images or [])
+            if isinstance(item, dict) and item.get("figure_id")
+        ]
         context = {
             "job": job,
             "plan": plan,
@@ -1040,26 +1169,24 @@ def run_directory(
             "record_order": order,
             "record_id": record_id,
             "initial_state": initial_state,
-            "figure_candidates": eligible_figures(job),
+            "complete_entry": normalize_record_shape(record_plan),
+            "figure_candidates": [],
+            "selected_figure_ids": prev_fig_ids,
+            "principle_done": False,
+            "image_done": False,
+            "principle_error": None,
             "image_analysis_error": None,
-            "repair_round": int((previous.get("result") or {}).get("repair_round", 0))
-            if isinstance(previous.get("result"), dict) else 0,
-            "repair_history": deepcopy((previous.get("result") or {}).get("repair_history", []))
-            if isinstance(previous.get("result"), dict) else [],
+            "repair_round": int(prev_result.get("repair_round", 0)) if prev_result else 0,
+            "repair_history": deepcopy(prev_result.get("repair_history", [])) if prev_result else [],
         }
 
-        pending_repair_stage = (
-            previous.get("result", {}).get("pending_repair_stage")
-            if isinstance(previous.get("result"), dict)
-            else None
-        )
+        pending_repair_stage = prev_result.get("pending_repair_stage") if prev_result else None
         if pending_repair_stage in _STAGE_ORDER and repair_enabled:
-            previous_result = previous.get("result")
             resumed_issues: list[dict[str, Any]] = []
-            if isinstance(previous_result, dict):
-                context["complete_entry"] = normalize_record_shape(previous_result)
+            if prev_result:
+                context["complete_entry"] = normalize_record_shape(prev_result)
                 initial_state["complete_entry"] = deepcopy(context["complete_entry"])
-                prev_verification = previous_result.get("source_verification")
+                prev_verification = prev_result.get("source_verification")
                 if isinstance(prev_verification, dict):
                     resumed_issues = _normalize_verification_issues(
                         prev_verification.get("issues", [])
@@ -1079,40 +1206,24 @@ def run_directory(
                 future = repair_base_pool.submit(_repair_base_record, context, base_graph)
                 repair_base_futures[future] = context
             elif pending_repair_stage == "principle_analysis":
-                stage_state = deepcopy(initial_state)
-                stage_state["force_stage"] = "principle_analysis"
-                if context.get("repair_feedback"):
-                    stage_state["repair_round"] = context["repair_round"]
-                    stage_state["repair_issues"] = deepcopy(resumed_issues)
-                    stage_state["repair_feedback"] = deepcopy(context["repair_feedback"])
-                future = repair_principle_pool.submit(principle_graph.invoke, stage_state)
-                principle_futures[future] = context
+                context["image_done"] = True
+                submit_principle_analysis(context, force=True, repair=True)
             else:
-                submit_image_analysis(context, force=True, repair=True)
+                context["principle_done"] = True
+                ensure_figures_then_image(context, force=True, repair=True)
             return
 
-        principle_stage = database.get_stage(
-            job["state_path"], record_id, "principle_analysis"
-        )
-        if principle_stage and principle_stage.get("status") == "completed":
-            principle_result = principle_stage.get("result", {})
-            context["complete_entry"] = _complete_entry(
-                principle_result, record_plan, record_id
-            )
-            context["principle_error"] = None
-            submit_image_analysis(context)
-            return
-
-        future = principle_pool.submit(principle_graph.invoke, initial_state)
-        principle_futures[future] = context
+        # Normal path: run Agent 2 (principles) and Figure Download -> Agent 3 in parallel.
+        submit_principle_analysis(context, force=False, repair=False)
+        ensure_figures_then_image(context, force=False, repair=False)
 
     def enqueue_article_plan(job: dict[str, Any], plan: dict[str, Any]) -> None:
         relative_path = job["relative_path"]
         state = database.load_state(job["state_path"])
-        pending = {
+        already_terminal = {
             record_plan["record_id"]
             for record_plan in plan["records"]
-            if not (
+            if (
                 state.get("records", {}).get(record_plan["record_id"], {}).get("status")
                 in {"qualified", "completed", "manual_review", "filtered_out", "deduplicated"}
                 and isinstance(
@@ -1121,40 +1232,72 @@ def run_directory(
                 )
             )
         }
+
+        active_records: list[tuple[int, dict[str, Any]]] = []
+        for order, record_plan in enumerate(plan["records"], start=1):
+            rec_id = record_plan["record_id"]
+            if rec_id in already_terminal:
+                continue
+            reasons = missing_record_requirements(record_plan)
+            if reasons:
+                save_early_filtered_record(job, record_plan, order, reasons)
+                continue
+            active_records.append((order, record_plan))
+
+        pending = {rp["record_id"] for _, rp in active_records}
         article_trackers[relative_path] = {
             "job": job,
             "plan": plan,
             "pending": pending,
             "finished": False,
+            "figures_ready": bool(xml_converter_script is None or job.get("figures_downloaded")),
+            "figures_submitted": False,
+            "figure_candidates": eligible_figures(job) if (xml_converter_script is None or job.get("figures_downloaded")) else [],
+            "waiting_for_figures": [],
         }
         if not pending:
             finish_article(job, plan)
             return
-        for order, record_plan in enumerate(plan["records"], start=1):
-            if record_plan["record_id"] in pending:
-                schedule_record(job, plan, record_plan, order)
+        for order, record_plan in active_records:
+            schedule_record(job, plan, record_plan, order)
 
-    def finish_article_error(
-        job: dict[str, Any], exc: Exception, status: str
-    ) -> None:
+    def finish_article_error(job: dict[str, Any], exc: Exception, status: str) -> None:
         error = _safe_error(exc)
         try:
             state = database.finish_article(job["state_path"], status, error=error)
             summaries.append(_summary(state))
         except Exception:
-            summaries.append(
-                {
-                    "article_id": job["article_id"],
-                    "relative_path": job["relative_path"],
-                    "status": status,
-                    "error": error,
-                }
-            )
+            summaries.append({
+                "article_id": job["article_id"],
+                "relative_path": job["relative_path"],
+                "status": status,
+                "error": error,
+            })
         _progress(job["article_id"], "article", status, detail=error["error_type"])
         update_article_progress(job, status)
 
-    def process_completed(done: set[Future[Any]], batch_base: set[Future[Any]] | None) -> None:
+    def process_completed(done: set[Future[Any]]) -> None:
         for future in done:
+            if future in figure_download_futures:
+                tracker = figure_download_futures.pop(future)
+                job = tracker["job"]
+                try:
+                    figures, fig_err = future.result()
+                except Exception as exc:
+                    figures, fig_err = [], _safe_error(exc)
+                job["figures"] = figures
+                job["figure_error"] = fig_err
+                job["figures_downloaded"] = True
+                database.save_article_figures(job["state_path"], figures, fig_err)
+                tracker["figures_ready"] = True
+                tracker["figure_candidates"] = eligible_figures(job)
+                waiters = list(tracker["waiting_for_figures"])
+                tracker["waiting_for_figures"].clear()
+                for ctx, f_flag, r_flag in waiters:
+                    ctx["figure_candidates"] = tracker["figure_candidates"]
+                    submit_image_analysis(ctx, force=f_flag, repair=r_flag)
+                continue
+
             if future in repair_base_futures:
                 context = repair_base_futures.pop(future)
                 try:
@@ -1162,34 +1305,22 @@ def run_directory(
                     context["complete_entry"] = _complete_entry(
                         result, context["record_plan"], context["record_id"]
                     )
-                    # Base repair invalidates every downstream stage for this
-                    # record, so the normal downstream chain is restarted.
                     context["initial_state"]["base_record"] = deepcopy(context["complete_entry"])
                     context["initial_state"]["complete_entry"] = deepcopy(context["complete_entry"])
-                    stage_state = deepcopy(context["initial_state"])
-                    stage_state["force_stage"] = "principle_analysis"
-                    if context.get("repair_issues"):
-                        stage_state["repair_round"] = max(1, int(context.get("repair_round", 1)))
-                        stage_state["repair_issues"] = deepcopy(context["repair_issues"])
-                        stage_state["repair_feedback"] = _build_repair_feedback(
-                            context["repair_issues"],
-                            repair_round=stage_state["repair_round"],
-                            target_stage="principle_analysis",
-                            record_id=context["record_id"],
-                            previous_record=context.get("complete_entry") or context.get("record_plan"),
-                        )
-                    future2 = repair_principle_pool.submit(principle_graph.invoke, stage_state)
-                    principle_futures[future2] = context
+                    context["principle_done"] = False
+                    context["image_done"] = False
+                    submit_principle_analysis(context, force=True, repair=True)
+                    ensure_figures_then_image(context, force=True, repair=True)
                 except Exception as exc:
-                    error = _safe_error(exc)
-                    context["principle_error"] = error
+                    context["principle_error"] = _safe_error(exc)
                     context["complete_entry"] = deepcopy(context["record_plan"])
-                    submit_image_analysis(context, force=True, repair=True)
+                    context["principle_done"] = True
+                    context["image_done"] = False
+                    ensure_figures_then_image(context, force=True, repair=True)
                 continue
+
             if future in base_futures:
                 job = base_futures.pop(future)
-                if batch_base is not None:
-                    batch_base.discard(future)
                 try:
                     plan, failure_summary = future.result()
                     if failure_summary is not None:
@@ -1211,10 +1342,7 @@ def run_directory(
                 except Exception as exc:
                     error = _safe_error(exc)
                     database.save_stage_error(
-                        job["state_path"],
-                        context["record_id"],
-                        "principle_analysis",
-                        error,
+                        job["state_path"], context["record_id"], "principle_analysis", error
                     )
                     context["complete_entry"] = deepcopy(context["record_plan"])
                     context["principle_error"] = error
@@ -1225,11 +1353,8 @@ def run_directory(
                         record_id=context["record_id"],
                         detail=error["error_type"],
                     )
-                submit_image_analysis(
-                    context,
-                    force=context.get("repair_start_stage") in {"base_extraction", "principle_analysis"},
-                    repair=bool(context.get("repair_round")),
-                )
+                context["principle_done"] = True
+                maybe_submit_verification(context)
                 continue
 
             if future in image_futures:
@@ -1237,17 +1362,14 @@ def run_directory(
                 try:
                     result = future.result()
                     context["image_analysis_error"] = result.get("image_analysis_error")
-                    attach_selected_figures(context, result.get("figure_ids", []))
+                    context["selected_figure_ids"] = result.get("figure_ids", [])
                 except Exception as exc:
                     error = _safe_error(exc)
                     database.save_stage_error(
-                        context["job"]["state_path"],
-                        context["record_id"],
-                        "image_analysis",
-                        error,
+                        context["job"]["state_path"], context["record_id"], "image_analysis", error
                     )
                     context["image_analysis_error"] = error
-                    attach_selected_figures(context, [])
+                    context["selected_figure_ids"] = []
                     _progress(
                         context["job"]["article_id"],
                         "image_analysis",
@@ -1255,7 +1377,8 @@ def run_directory(
                         record_id=context["record_id"],
                         detail=error["error_type"],
                     )
-                submit_verification(context)
+                context["image_done"] = True
+                maybe_submit_verification(context)
                 continue
 
             if future in verification_futures:
@@ -1269,10 +1392,7 @@ def run_directory(
                     verification = {}
                     verification_error = _safe_error(exc)
                     database.save_stage_error(
-                        job["state_path"],
-                        context["record_id"],
-                        "source_verification",
-                        verification_error,
+                        job["state_path"], context["record_id"], "source_verification", verification_error
                     )
                     _progress(
                         job["article_id"],
@@ -1284,33 +1404,20 @@ def run_directory(
                 finalize_record(context, verification, verification_error)
 
     with (
-        ThreadPoolExecutor(max_workers=base_workers, thread_name_prefix="metal-base") as base_pool,
-        ThreadPoolExecutor(
-            max_workers=principle_workers, thread_name_prefix="metal-principle"
-        ) as principle_pool,
-        ThreadPoolExecutor(
-            max_workers=image_workers, thread_name_prefix="metal-images"
-        ) as image_pool,
-        ThreadPoolExecutor(
-            max_workers=verification_workers, thread_name_prefix="metal-verification"
-        ) as verification_pool,
-        ThreadPoolExecutor(
-            max_workers=repair_base_concurrency, thread_name_prefix="metal-repair-base"
-        ) as repair_base_pool,
-        ThreadPoolExecutor(
-            max_workers=repair_principle_concurrency, thread_name_prefix="metal-repair-principle"
-        ) as repair_principle_pool,
-        ThreadPoolExecutor(
-            max_workers=repair_image_concurrency, thread_name_prefix="metal-repair-image"
-        ) as repair_image_pool,
+        ThreadPoolExecutor(max_workers=base_workers, thread_name_prefix="extract-base") as base_pool,
+        ThreadPoolExecutor(max_workers=figure_download_concurrency, thread_name_prefix="extract-figdl") as figure_pool,
+        ThreadPoolExecutor(max_workers=principle_workers, thread_name_prefix="extract-principle") as principle_pool,
+        ThreadPoolExecutor(max_workers=image_workers, thread_name_prefix="extract-images") as image_pool,
+        ThreadPoolExecutor(max_workers=verification_workers, thread_name_prefix="extract-verify") as verification_pool,
+        ThreadPoolExecutor(max_workers=repair_base_concurrency, thread_name_prefix="repair-base") as repair_base_pool,
+        ThreadPoolExecutor(max_workers=repair_principle_concurrency, thread_name_prefix="repair-principle") as repair_principle_pool,
+        ThreadPoolExecutor(max_workers=repair_image_concurrency, thread_name_prefix="repair-image") as repair_image_pool,
     ):
         batches = (
             iter_xml_article_batches(
                 source,
                 converted_json_dir=database.converted_json_dir,
-                figures_dir=database.figures_dir,
                 converter_script=xml_converter_script,
-                figure_settings=figure_settings,
                 batch_size=batch_size,
                 preparation_concurrency=xml_preparation_concurrency,
                 startup_batch_size=xml_startup_batch_size,
@@ -1348,27 +1455,18 @@ def run_directory(
             except Exception as exc:
                 error = _safe_error(exc)
                 relative_path = str(article_input.get("relative_path") or "unknown.xml")
-                failed_job = {
-                    "article_id": Path(relative_path).stem,
-                    "relative_path": relative_path,
-                }
-                _progress(
-                    failed_job["article_id"],
-                    "database_register",
-                    "failed",
-                    detail=error["error_type"],
-                )
-                summaries.append(
-                    {
-                        **failed_job,
-                        "status": "failed",
-                        "record_count": 0,
-                        "record_status_counts": {},
-                        "error": error,
-                    }
-                )
+                failed_job = {"article_id": Path(relative_path).stem, "relative_path": relative_path}
+                _progress(failed_job["article_id"], "database_register", "failed", detail=error["error_type"])
+                summaries.append({
+                    **failed_job,
+                    "status": "failed",
+                    "record_count": 0,
+                    "record_status_counts": {},
+                    "error": error,
+                })
                 update_article_progress(failed_job, "failed")
                 return
+
             try:
                 state = database.load_state(job["state_path"])
                 screening = job.get("screening") or state.get("screening") or {}
@@ -1377,12 +1475,8 @@ def run_directory(
                     and screening.get("enabled", screening_enabled)
                     and not screening.get("eligible", True)
                 ):
-                    screened_status = str(
-                        screening.get("status") or "screened_out_non_metal"
-                    )
-                    final_state = database.finish_article(
-                        job["state_path"], screened_status
-                    )
+                    screened_status = str(screening.get("status") or "screened_out_non_metal")
+                    final_state = database.finish_article(job["state_path"], screened_status)
                     _progress(
                         job["article_id"],
                         "article_screening",
@@ -1404,11 +1498,7 @@ def run_directory(
                     terminal_statuses.add("failed")
                 if state.get("status") in terminal_statuses:
                     checkpoint_status = str(state["status"])
-                    _progress(
-                        job["article_id"],
-                        "article",
-                        f"skipped_{checkpoint_status}_checkpoint",
-                    )
+                    _progress(job["article_id"], "article", f"skipped_{checkpoint_status}_checkpoint")
                     summaries.append(_summary(state, skipped=True))
                     update_article_progress(job, checkpoint_status)
                     return
@@ -1422,9 +1512,7 @@ def run_directory(
                         "failed",
                         detail=job["load_error"].get("error_type", "parse_error"),
                     )
-                    _save_article_failure(
-                        job, database, "__input_parse__", job["load_error"]
-                    )
+                    _save_article_failure(job, database, "__input_parse__", job["load_error"])
                     failed_state = database.finish_article(
                         job["state_path"], "failed", error=job["load_error"]
                     )
@@ -1433,57 +1521,63 @@ def run_directory(
                     return
 
                 state = database.load_state(job["state_path"])
-                plan = (
-                    state.get("article_plan")
-                    if state.get("plan_status") == "completed"
-                    else None
-                )
+                plan = state.get("article_plan") if state.get("plan_status") == "completed" else None
                 if isinstance(plan, dict) and plan.get("base_extraction_version") == 1:
                     _progress(job["article_id"], "base_extraction", "reused_checkpoint")
                     enqueue_article_plan(job, plan)
                 else:
                     database.mark_plan_running(job["state_path"])
-                    future = base_pool.submit(
-                        _extract_base_plan, job, database, base_graph
-                    )
+                    future = base_pool.submit(_extract_base_plan, job, database, base_graph)
                     base_futures[future] = job
             except Exception as exc:
                 finish_article_error(job, exc, "failed")
 
         source_thread = Thread(
             target=produce_source_inputs,
-            name="metal-article-input-producer",
+            name="article-input-producer",
             daemon=True,
         )
         source_thread.start()
         source_finished = False
-        while not source_finished or base_futures or repair_base_futures or principle_futures or image_futures or verification_futures:
-            received_input = False
-            try:
-                source_item = source_queue.get(timeout=0.05)
-            except Empty:
-                source_item = None
-            if source_item is source_done_marker:
-                source_finished = True
-            elif source_item is not None:
-                received_input = True
-                submit_article_input(source_item)
+        try:
+            while (
+                not source_finished
+                or base_futures
+                or figure_download_futures
+                or repair_base_futures
+                or principle_futures
+                or image_futures
+                or verification_futures
+            ):
+                received_input = False
+                try:
+                    source_item = source_queue.get(timeout=0.05)
+                except Empty:
+                    source_item = None
+                if source_item is source_done_marker:
+                    source_finished = True
+                elif source_item is not None:
+                    received_input = True
+                    submit_article_input(source_item)
 
-            pending = (
-                set(base_futures)
-                | set(repair_base_futures)
-                | set(principle_futures)
-                | set(image_futures)
-                | set(verification_futures)
-            )
-            if pending:
-                done, _ = wait(
-                    pending,
-                    timeout=0 if received_input else 0.05,
-                    return_when=FIRST_COMPLETED,
+                pending = (
+                    set(base_futures)
+                    | set(figure_download_futures)
+                    | set(repair_base_futures)
+                    | set(principle_futures)
+                    | set(image_futures)
+                    | set(verification_futures)
                 )
-                if done:
-                    process_completed(done, None)
+                if pending:
+                    done, _ = wait(
+                        pending,
+                        timeout=0 if received_input else 0.05,
+                        return_when=FIRST_COMPLETED,
+                    )
+                    if done:
+                        process_completed(done)
+        finally:
+            progress_bar.close()
 
         source_thread.join()
         if source_errors:
@@ -1534,13 +1628,7 @@ def _extract_base_plan(
 
 
 def _repair_base_record(context: dict[str, Any], base_graph: Any) -> dict[str, Any]:
-    """Re-run the article-level base extractor with verification error feedback.
-
-    Agent 1 is article-granular. The repair queue re-sends the complete article
-    together with the structured verification error descriptions, then selects
-    the row at the original order (falling back to material name) so downstream
-    repair remains record-granular.
-    """
+    """Re-run the article-level base extractor with verification error feedback."""
     job = context["job"]
     repair_issues = deepcopy(context.get("repair_issues", []))
     repair_round = max(1, int(context.get("repair_round", 1)))
@@ -1551,16 +1639,17 @@ def _repair_base_record(context: dict[str, Any], base_graph: Any) -> dict[str, A
         record_id=context["record_id"],
         previous_record=context.get("complete_entry") or context.get("record_plan"),
     ) or deepcopy(context.get("repair_feedback"))
-    invoke_state: dict[str, Any] = {
-        "article_id": job["article_id"],
-        "relative_path": job["relative_path"],
-        "source_context": _build_base_extraction_context(job["article"]),
-        "force_stage": "base_extraction",
-        "repair_round": repair_round,
-        "repair_issues": repair_issues,
-        "repair_feedback": repair_feedback,
-    }
-    extracted = base_graph.invoke(invoke_state)
+    extracted = base_graph.invoke(
+        {
+            "article_id": job["article_id"],
+            "relative_path": job["relative_path"],
+            "source_context": _build_base_extraction_context(job["article"]),
+            "force_stage": "base_extraction",
+            "repair_round": repair_round,
+            "repair_issues": repair_issues,
+            "repair_feedback": repair_feedback,
+        }
+    )
     plan = _normalize_base_extraction(extracted.get("base_extraction"), job["article_id"])
     target_order = int(context.get("record_order", 1))
     candidates = plan.get("records", [])
@@ -1618,7 +1707,7 @@ def _complete_entry(
 
 
 def _normalize_base_extraction(value: Any, article_id: str) -> dict[str, Any]:
-    """Assign stable row IDs and normalize every record to the fixed shape."""
+    """Assign stable row IDs and normalize every record to the canonical shape."""
     result = as_agent_result(value, "main_agent")
     raw_records = result.get("records")
     if not isinstance(raw_records, list):
@@ -1652,54 +1741,19 @@ def _normalize_base_extraction(value: Any, article_id: str) -> dict[str, Any]:
         "rejected_record_count": len(rejected),
         "rejected_records": rejected,
     }
-    # An article with no valid steel rows is a scope exclusion. It must not be
-    # reported as a successfully extracted article with an empty plan.
     if not records:
         plan["scope_status"] = "screened_out_no_valid_steel_records"
     return plan
 
 
 def _build_base_extraction_context(article: dict[str, Any]) -> dict[str, Any]:
-    """Match the legacy extractor's body/table input while preserving full review context.
-
-    The pasted extractor selects ``predata[1:-1]`` and all tables. When a
-    parsed article already has ``sections_tree``, that canonical body is used
-    instead so duplicated predata is not sent twice.
-    """
+    """Build compact article context for Agent 1 while preserving tables."""
     context = build_source_context(article)
     if "sections_tree" not in context and isinstance(context.get("predata"), list):
         context["predata"] = context["predata"][1:-1]
     if isinstance(article.get("tables"), list):
         context["tables"] = deepcopy(article["tables"])
     return context
-
-
-def _save_record_fallback(
-    job: dict[str, Any],
-    database: FileDatabase,
-    record_plan: dict[str, Any],
-    order: int,
-    exc: Exception,
-) -> None:
-    error = _safe_error(exc)
-    record_id = record_plan["record_id"]
-    result = normalize_final_record(record_plan)
-    result.update(
-        {
-            "schema_version": RECORD_SCHEMA_VERSION,
-            "article_id": job["article_id"],
-            "record_id": record_id,
-            "record_order": order,
-            "record_status": "partial",
-            "manual_review_required": True,
-            "manual_review_reasons": ["record_graph_failed"],
-            "source_verification": {"status": "not_completed", "summary": "Record graph failed before source review."},
-            "rule_check": {"completed": True, "passed": False, "warnings": ["Record graph failed before all nodes completed."]},
-            "filter_reasons": [],
-            "errors": [error],
-        }
-    )
-    database.save_record_result(job["state_path"], record_id, result, "partial", [error])
 
 
 def _save_article_failure(
@@ -1710,19 +1764,23 @@ def _save_article_failure(
 ) -> None:
     row = normalize_final_record(
         {
-        "doi": job.get("article_id"),
-        "schema_version": RECORD_SCHEMA_VERSION,
-        "article_id": job["article_id"],
-        "record_id": record_id,
-        "record_order": 0,
-        "record_status": "failed",
-        "manual_review_required": True,
-        "manual_review_reasons": ["article_processing_failed"],
-        "complete_entry": {},
-        "source_verification": {"status": "not_run"},
-        "rule_check": {"completed": True, "passed": False, "warnings": [error.get("message", "Article-level processing failed.")]},
-        "filter_reasons": [],
-        "errors": [error],
+            "doi": job.get("article_id"),
+            "schema_version": RECORD_SCHEMA_VERSION,
+            "article_id": job["article_id"],
+            "record_id": record_id,
+            "record_order": 0,
+            "record_status": "failed",
+            "manual_review_required": True,
+            "manual_review_reasons": ["article_processing_failed"],
+            "complete_entry": {},
+            "source_verification": {"status": "not_run"},
+            "rule_check": {
+                "completed": True,
+                "passed": False,
+                "warnings": [error.get("message", "Article-level processing failed.")],
+            },
+            "filter_reasons": [],
+            "errors": [error],
         }
     )
     database.save_record_result(job["state_path"], record_id, row, "failed", [error])
@@ -1761,6 +1819,6 @@ def _langgraph_api() -> tuple[Any, Any, Any]:
         from langgraph.graph import END, START, StateGraph
     except ImportError as exc:
         raise RuntimeError(
-            "LangGraph is required to build the workflow. Install this project with `pip install -e .`."
+            "LangGraph is required to run the extraction workflow. Install dependencies with `pip install -r requirements.txt`."
         ) from exc
     return StateGraph, START, END

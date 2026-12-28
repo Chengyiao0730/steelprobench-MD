@@ -30,8 +30,30 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _figure_manifest_hash(figures: list[dict[str, Any]]) -> str:
+    manifest = [
+        {
+            key: figure.get(key)
+            for key in (
+                "figure_id",
+                "figure",
+                "caption",
+                "caption_path",
+                "image_path",
+                "caption_valid",
+                "image_valid",
+            )
+        }
+        for figure in figures
+        if isinstance(figure, dict)
+    ]
+    return hashlib.sha256(
+        json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
 class FileDatabase:
-    """A small file-backed database for source files, article state, and JSONL rows."""
+    """A file-backed database for source files, article state, deferred figures, and JSONL rows."""
 
     def __init__(self, root: str | Path) -> None:
         self.root = Path(root).expanduser().resolve()
@@ -56,6 +78,7 @@ class FileDatabase:
 
     def register_article(self, article_input: ArticleInput) -> dict[str, Any]:
         """Archive one source input and initialize or reuse its persistent state."""
+        deferred = bool(article_input.get("figures_deferred", False))
         relative = _safe_relative_path(article_input["relative_path"])
         source_path = Path(article_input["source_path"]).expanduser().resolve()
         load_error = deepcopy(article_input.get("load_error"))
@@ -83,30 +106,15 @@ class FileDatabase:
         article_id, id_source = build_article_id(article_input["article"], str(source_path))
         figures = deepcopy(article_input.get("figures", []))
         figure_error = deepcopy(article_input.get("figure_error"))
-        figure_manifest = [
-            {
-                key: figure.get(key)
-                for key in (
-                    "figure_id",
-                    "figure",
-                    "caption",
-                    "caption_path",
-                    "image_path",
-                    "caption_valid",
-                    "image_valid",
-                )
-            }
-            for figure in figures
-            if isinstance(figure, dict)
-        ]
-        figure_manifest_sha256 = hashlib.sha256(
-            json.dumps(figure_manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        ).hexdigest()
 
         with self._lock:
             if source_bytes is not None and archive_path.resolve() != source_path:
                 _atomic_write_bytes(archive_path, source_bytes)
             old_state = self._read_state(state_path)
+            if deferred and old_state is not None and old_state.get("figures_downloaded"):
+                figures = deepcopy(old_state.get("figures", []))
+                figure_error = deepcopy(old_state.get("figure_error"))
+            figure_manifest_sha256 = _figure_manifest_hash(figures)
             same_input = old_state is not None and old_state.get("input_sha256") == input_hash
             screening_policy_changed = (
                 same_input
@@ -138,6 +146,7 @@ class FileDatabase:
                     "figure_manifest_sha256": figure_manifest_sha256,
                     "figures": figures,
                     "figure_error": figure_error,
+                    "figures_downloaded": not deferred,
                     "screening": screening,
                     "screening_policy": screening_policy,
                     "status": "queued",
@@ -188,6 +197,8 @@ class FileDatabase:
                 _atomic_write_json(state_path, state)
                 self._sync_jsonl(state)
 
+            figures_downloaded = bool(state.get("figures_downloaded", not deferred))
+
         return {
             "article_id": article_id,
             "id_source": id_source,
@@ -203,9 +214,27 @@ class FileDatabase:
             "article": deepcopy(article_input["article"]),
             "figures": figures,
             "figure_error": figure_error,
+            "figures_downloaded": figures_downloaded,
             "screening": screening,
             "load_error": load_error,
         }
+
+    def save_article_figures(
+        self,
+        state_path: str | Path,
+        figures: list[dict[str, Any]],
+        figure_error: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Persist lazily downloaded figures after Agent 1 confirms qualifying records."""
+        with self._lock:
+            state = self.load_state(state_path)
+            state["figures"] = deepcopy(figures)
+            state["figure_error"] = deepcopy(figure_error)
+            state["figure_manifest_sha256"] = _figure_manifest_hash(figures)
+            state["figures_downloaded"] = True
+            state["updated_at"] = utc_now()
+            _atomic_write_json(state_path, state)
+            return state
 
     def _archive_old_workflow(
         self,

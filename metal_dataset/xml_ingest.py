@@ -1,4 +1,4 @@
-"""Prepare Elsevier XML articles for the extraction workflow."""
+"""Fast text-only XML preparation before Agent 1 and lazy figure download after Agent 1."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from pathlib import Path
 from threading import RLock
 from typing import Any, Iterator, Mapping
 
-from metal_dataset.contracts import ArticleInput
+from metal_dataset.figure_downloader import process_paper_parallel
 from metal_dataset.scope_filter import screen_article
 
 
@@ -23,24 +23,18 @@ def iter_xml_article_batches(
     input_dir: str | Path,
     *,
     converted_json_dir: str | Path,
-    figures_dir: str | Path,
     converter_script: str | Path,
-    figure_settings: Mapping[str, Any] | None = None,
-    batch_size: int = 8,
-    preparation_concurrency: int = 4,
+    batch_size: int = 24,
+    preparation_concurrency: int = 8,
     startup_batch_size: int = 1,
     output_dir: str | Path | None = None,
     screening_enabled: bool = True,
     strict_steel_scope: bool = True,
-) -> Iterator[list[ArticleInput]]:
-    """Prepare XMLs concurrently and yield as soon as the startup batch is ready.
+) -> Iterator[list[dict[str, Any]]]:
+    """Convert XML to JSON and run steel pre-screening without blocking on figure downloads.
 
-    The converter's JSON is stored as a resumable intermediate artifact. Image
-    download failures are recorded in ``figure_error`` and do not prevent text
-    extraction; only figures with a non-empty caption and a valid local image
-    are offered to the figure-linking agent. XML conversion and image download
-    run in a bounded worker pool, so ready papers can enter extraction while
-    the remaining input papers are still being prepared.
+    Figures are downloaded lazily only after Agent 1 confirms at least one
+    qualifying steel record for the article.
     """
     if min(batch_size, preparation_concurrency, startup_batch_size) < 1:
         raise ValueError("Batch size and XML preparation settings must be at least 1")
@@ -60,35 +54,28 @@ def iter_xml_article_batches(
         raise FileNotFoundError(f"No XML files found under {source_root}")
 
     converted_root = Path(converted_json_dir).expanduser().resolve()
-    figures_root = Path(figures_dir).expanduser().resolve()
-    settings = dict(figure_settings or {})
     path_iter = iter(paths)
-    startup_batch: list[ArticleInput] = []
-    pending: dict[Future[ArticleInput], Path] = {}
-    worker_count = min(preparation_concurrency, batch_size)
+    startup_batch: list[dict[str, Any]] = []
+    pending: dict[Future[dict[str, Any]], Path] = {}
+    worker_count = min(preparation_concurrency, max(batch_size, 1))
 
     with ThreadPoolExecutor(
         max_workers=worker_count,
-        thread_name_prefix="metal-xml-prepare",
+        thread_name_prefix="xml-prepare",
     ) as pool:
         def submit_next() -> bool:
             try:
                 xml_path = next(path_iter)
             except StopIteration:
                 return False
-            prepare_settings = {
-                **settings,
-                "__screening_enabled": screening_enabled,
-                "__strict_steel_scope": strict_steel_scope,
-            }
             future = pool.submit(
-                _prepare_xml_article,
+                _prepare_xml_text_only,
                 xml_path,
                 source_root,
                 converted_root,
-                figures_root,
                 converter_script,
-                prepare_settings,
+                screening_enabled,
+                strict_steel_scope,
             )
             pending[future] = xml_path
             return True
@@ -103,9 +90,6 @@ def iter_xml_article_batches(
                 try:
                     prepared = future.result()
                 except Exception as exc:
-                    # The worker normally converts article failures into a
-                    # per-paper result, but preserve isolation for unexpected
-                    # preparation exceptions as well.
                     prepared = _failed_article_input(exc, xml_path, source_root)
                 if len(startup_batch) < startup_batch_size:
                     startup_batch.append(prepared)
@@ -120,26 +104,53 @@ def iter_xml_article_batches(
             yield startup_batch
 
 
-def _prepare_xml_article(
+def download_article_figures(
+    xml_path: str | Path,
+    relative_path: str,
+    figures_root: str | Path,
+    figure_settings: Mapping[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, str] | None]:
+    """Download and validate figures lazily for one article after Agent 1."""
+    src = Path(xml_path)
+    if src.suffix.lower() != ".xml" or not src.is_file():
+        return [], None
+    figure_output = Path(figures_root).expanduser().resolve() / Path(relative_path).parent
+    settings = dict(figure_settings or {})
+    try:
+        rows = process_paper_parallel(src, figure_output, settings=settings)
+        normalized = _normalize_figure_rows(rows)
+        successful = sum(1 for row in normalized if row.get("image_valid"))
+        print(
+            f"[figures] article={src.name} total={len(normalized)} "
+            f"downloaded_or_cached={successful}",
+            flush=True,
+        )
+        return normalized, None
+    except Exception as exc:
+        err = _safe_error(exc)
+        print(
+            f"[figures] article={src.name} status=failed error={err['error_type']}",
+            flush=True,
+        )
+        return [], err
+
+
+def _prepare_xml_text_only(
     xml_path: Path,
     source_root: Path,
     converted_root: Path,
-    figures_root: Path,
     converter_script: str | Path,
-    figure_settings: dict[str, Any],
-) -> ArticleInput:
-    screening_enabled = bool(figure_settings.pop("__screening_enabled", True))
-    strict_steel_scope = bool(figure_settings.pop("__strict_steel_scope", True))
+    screening_enabled: bool,
+    strict_steel_scope: bool,
+) -> dict[str, Any]:
     relative = xml_path.relative_to(source_root).as_posix()
     json_path = converted_root / Path(relative).with_suffix(".json")
-    figure_output = figures_root / Path(relative).parent
     article: dict[str, Any] = {}
     load_error: dict[str, str] | None = None
-    figures: list[dict[str, Any]] = []
-    figure_error: dict[str, str] | None = None
-    screening: dict[str, Any]
     try:
-        _convert_xml(xml_path, json_path, converter_script)
+        # Reuse existing converted JSON when present and non-empty to speed up resumes
+        if not (json_path.is_file() and json_path.stat().st_size > 0):
+            _convert_xml(xml_path, json_path, converter_script)
         with json_path.open("r", encoding="utf-8") as stream:
             converted = json.load(stream)
         if not isinstance(converted, dict):
@@ -163,41 +174,29 @@ def _prepare_xml_article(
             "excluded_hits": [],
         }
 
-    if load_error is None and screening.get("eligible"):
-        try:
-            rows = _download_figures(xml_path, figure_output, figure_settings)
-            figures = _normalize_figure_rows(rows)
-        except Exception as exc:
-            figure_error = _safe_error(exc)
-            print(
-                f"[figures] article={xml_path.name} status=failed "
-                f"error={figure_error['error_type']}",
-                flush=True,
-            )
-
-    item: dict[str, Any] = {
+    return {
         "source_path": str(xml_path.resolve()),
         "relative_path": relative,
         "article": article,
         "load_error": load_error,
-        "figures": figures,
-        "figure_error": figure_error,
+        "figures": [],
+        "figure_error": None,
+        "figures_deferred": True,
         "screening": screening,
     }
-    return item  # type: ignore[return-value]
 
 
 def _failed_article_input(
     exc: Exception, xml_path: Path, source_root: Path
-) -> ArticleInput:
-    error = _safe_error(exc)
+) -> dict[str, Any]:
     return {
         "source_path": str(xml_path.resolve()),
         "relative_path": xml_path.relative_to(source_root).as_posix(),
         "article": {},
-        "load_error": error,
+        "load_error": _safe_error(exc),
         "figures": [],
         "figure_error": None,
+        "figures_deferred": True,
         "screening": {
             "enabled": True,
             "strict_steel_scope": True,
@@ -214,44 +213,13 @@ def _convert_xml(xml_path: Path, output_path: Path, converter_script: str | Path
     if not callable(process_xml_file):
         raise TypeError("xml2json module must expose process_xml_file(xml_path, output_dir).")
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    # Remove stale derived JSON first because the user's converter catches
-    # exceptions internally and otherwise might leave a previous conversion.
     output_path.unlink(missing_ok=True)
-    # The supplied helper prints emoji status lines; suppress helper stdout so
-    # a Windows code page cannot turn a successful conversion into an encoding
-    # exception. The workflow emits its own ASCII-safe progress events.
-    # Replace only this helper module's print function; redirect_stdout would
-    # mutate process-global stdout and race with concurrent preparations.
+    # Suppress converter stdout in worker threads; emit ASCII-safe progress instead.
     converter.print = lambda *_args, **_kwargs: None
     process_xml_file(str(xml_path), str(output_path.parent))
     if not output_path.is_file():
         raise RuntimeError(f"xml2json did not create the expected file: {output_path.name}")
     print(f"[xml] converted source={xml_path.name} json={output_path.name}", flush=True)
-
-
-def _download_figures(
-    xml_path: Path, output_dir: Path, settings: dict[str, Any]
-) -> list[dict[str, Any]]:
-    module_path = Path(__file__).resolve().parent.parent / "xmldimg.py"
-    module = _load_module(module_path, "metal_dataset_xmldimg")
-    process_paper = getattr(module, "process_paper", None)
-    if not callable(process_paper):
-        raise TypeError("xmldimg module must expose process_paper(xml_path, output_dir, settings=...).")
-    module.print = lambda *_args, **_kwargs: None
-    rows = process_paper(xml_path, output_dir, settings=settings)
-    if not isinstance(rows, list):
-        raise TypeError("xmldimg.process_paper must return a list of figure metadata rows.")
-    successful = sum(
-        isinstance(row, dict) and str(row.get("status", "")).lower()
-        in {"downloaded", "already_exists"}
-        for row in rows
-    )
-    print(
-        f"[figures] article={xml_path.name} total={len(rows)} "
-        f"downloaded_or_cached={successful}",
-        flush=True,
-    )
-    return rows
 
 
 def _load_module(path: Path, module_name: str) -> Any:
