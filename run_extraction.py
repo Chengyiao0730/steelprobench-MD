@@ -25,7 +25,7 @@ from metal_dataset.openai_adapter import (
     RECOMMENDED_MAX_TOKENS,
     build_agent_callbacks,
 )
-from metal_dataset.workflow import run_directory
+from metal_dataset.workflow import SUCCESSFUL_ARTICLE_STATUSES, run_directory
 
 
 ROLE_LABELS = {
@@ -296,11 +296,14 @@ def main(argv: list[str] | None = None) -> int:
         show_progress=not args.no_progress,
     )
 
-    status_counts = Counter(item.get("status", "unknown") for item in summaries)
+    status_counts = Counter(item.get("status") or "unknown" for item in summaries)
     print("\n[extract] Run summary:", flush=True)
     print(f"  Total articles processed: {len(summaries)}", flush=True)
     for status, count in sorted(status_counts.items()):
         print(f"  - {status}: {count}", flush=True)
+    # Skipping a failed checkpoint leaves that article unresolved.
+    if not summaries or status_counts.keys() - SUCCESSFUL_ARTICLE_STATUSES:
+        return 1
     return 0
 
 

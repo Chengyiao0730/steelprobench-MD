@@ -11,6 +11,7 @@ from typing import Any
 
 from metal_dataset.contracts import ArticleInput
 from metal_dataset.scope_filter import screen_article
+from tools.article_doi import normalize_doi
 
 
 def load_article_directory(
@@ -128,13 +129,8 @@ def _reject_nonstandard_constant(value: str) -> None:
 def build_article_id(article: dict[str, Any], source_path: str) -> tuple[str, str]:
     """Return (article_id, id_source); use the filename when DOI is absent."""
     for key in ("doi", "DOI"):
-        value = article.get(key)
-        if isinstance(value, str) and value.strip():
-            doi = value.strip()
-            for prefix in ("https://doi.org/", "http://doi.org/", "doi:"):
-                if doi.lower().startswith(prefix):
-                    doi = doi[len(prefix):].strip()
-                    break
+        doi = normalize_doi(article.get(key))
+        if doi:
             return doi, "doi"
     return Path(source_path).stem, "filename"
 

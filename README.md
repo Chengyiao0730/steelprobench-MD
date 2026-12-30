@@ -95,6 +95,22 @@ Inside `--database-dir`, the pipeline creates:
 | `converted_json/` | Cached JSON articles converted from input XML files. |
 | `figures/` | Downloaded JPEGs and extracted figure captions (only for articles with qualifying steel records). |
 
+### Article identity and resumes
+
+The bundled converter extracts the article DOI from JATS/NLM or Elsevier metadata and strips resolver prefixes. The sample should produce `10.9999/sample.steel.316l.001` in both `article_id` and `doi`. When source metadata has no usable DOI, `article_id` falls back to the filename stem and `doi` remains JSON `null`. Output filenames still follow input paths.
+
+To refresh older XML results, rerun the original command with the same input and database directories. The bundled converter refreshes cached JSON that lacks the `doi` key. For unchanged sources, completed checkpoints and exported rows receive the corrected identifiers without repeating model calls. For `--json-input`, supply the DOI in the source JSON under `doi` or `DOI`.
+
+### Batch exit codes
+
+Check the printed run summary and the process exit code.
+
+| Code | Meaning |
+|---|---|
+| `0` | All articles completed, went to manual review, or were screened out normally. |
+| `1` | At least one article failed, was partial, or had an unknown result, or the batch returned no results. A skipped failed checkpoint still counts as a failure. Use `--failed-article-policy retry` to retry it. |
+| `2` | Invalid command-line arguments. |
+
 ---
 
 ## Pipeline Architecture
@@ -128,6 +144,7 @@ steelprobench-MD/
 ├── oa_figures_manifest.csv        # Open-access figure index & SHA-256 manifest
 ├── xmldimg.py                     # Multi-source Elsevier & JATS figure parser/downloader
 ├── tools/
+│   ├── article_doi.py             # Shared article DOI extraction and normalization
 │   └── xml2json.py                # Multi-source Elsevier & JATS XML-to-JSON converter
 ├── data/
 │   └── sample_papers/
@@ -144,6 +161,7 @@ steelprobench-MD/
 │   ├── scope_filter.py            # Closed 51-class steel taxonomy & vocabulary pre-screening
 │   └── io.py                      # JSON batch reader & source context builder
 └── tests/
+    ├── test_cli.py                # Batch exit codes and failure reporting
     └── test_pipeline.py           # Offline unit & integration test suite
 ```
 
@@ -161,8 +179,8 @@ steelprobench-MD/
 
 ## Running Tests
 
-Run the full offline unit and integration test suite (uses mocked agent callbacks; no LLM server required):
+Run the offline unit and integration tests with mocked agent callbacks.
 
 ```bash
-python -m unittest -v tests/test_pipeline.py
+python -m unittest discover -s tests -v
 ```

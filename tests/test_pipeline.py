@@ -25,6 +25,8 @@ from metal_dataset.openai_adapter import (
 )
 from metal_dataset.record_schema import FINAL_METADATA_ORDER, RECORD_FIELD_ORDER, RECORD_SCHEMA_VERSION
 from metal_dataset.workflow import run_directory
+from metal_dataset.io import build_article_id
+from tools.xml2json import process_xml_file
 
 
 SAMPLE_JATS_XML = """<?xml version="1.0" encoding="UTF-8"?>
@@ -90,6 +92,90 @@ def _incomplete_base_record() -> dict:
     rec["elongation_unit"] = None
     rec["mechanical_properties"] = []
     return rec
+
+
+class ArticleIdentityTests(unittest.TestCase):
+    def test_converter_preserves_article_doi_only(self) -> None:
+        sample = (PROJECT_ROOT / "data/sample_papers/sample_316l_steel.xml").read_text(encoding="utf-8")
+        elsevier = """<full-text-retrieval-response xmlns:p="http://prismstandard.org/namespaces/basic/2.0/"
+                  xmlns:ce="http://www.elsevier.com/xml/common/dtd">
+          <coredata><p:doi>https://dx.doi.org/10.1016/J.Sample.123</p:doi></coredata>
+          <originalText><ce:section><ce:section-title>Results</ce:section-title>
+            <ce:para>Tensile test of steel.</ce:para></ce:section></originalText>
+          <references><ref><p:doi>10.1000/cited</p:doi></ref></references>
+        </full-text-retrieval-response>"""
+        no_doi = SAMPLE_JATS_XML.replace('pub-id-type="doi"', 'pub-id-type="publisher-id"').replace(
+            "</article>", '<back><ref-list><ref><pub-id pub-id-type="doi">10.1000/cited</pub-id>'
+            '</ref></ref-list></back></article>'
+        )
+        cases = [
+            (sample, "10.9999/sample.steel.316l.001"),
+            (SAMPLE_JATS_XML.replace('<article ', '<article xmlns="urn:jats" ')
+             .replace('type="doi">', 'type="DOI">doi: '), "10.9999/steel.001"),
+            (elsevier, "10.1016/J.Sample.123"),
+            (elsevier.replace("https://dx.doi.org/10.1016/J.Sample.123", ""), None),
+            (no_doi, None),
+            (no_doi.replace("</article>", '<sub-article><front><article-meta>'
+                            '<article-id pub-id-type="doi">10.1000/child</article-id>'
+                            '</article-meta></front></sub-article></article>'), None),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            for i, (xml, expected) in enumerate(cases):
+                with self.subTest(case=i):
+                    src = Path(tmp) / f"arbitrary_name_{i}.xml"
+                    src.write_text(xml, encoding="utf-8")
+                    process_xml_file(src, tmp)
+                    article = json.loads(src.with_suffix(".json").read_text(encoding="utf-8"))
+                    self.assertEqual(article["doi"], expected)
+                    identity = (expected, "doi") if expected else (src.stem, "filename")
+                    self.assertEqual(build_article_id(article, str(src)), identity)
+
+    def test_legacy_xml_resume_corrects_identifiers_without_model_calls(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            inputs = Path(tmp) / "inputs"
+            inputs.mkdir()
+            db = Path(tmp) / "db"
+            (inputs / "plain.xml").write_text(SAMPLE_JATS_XML, encoding="utf-8")
+            args = dict(input_dir=inputs, database_dir=db, xml_converter_script=XML_CONVERTER,
+                        show_progress=False)
+            callbacks = {
+                "main_agent": lambda _: {"records": [_valid_base_record()]},
+                "principle_analyst": lambda p: {"complete_entry": p["base_record"]},
+                "image_analyst": lambda _: {"figure_ids": []},
+                "source_verifier": lambda _: {"status": "qualified", "summary": "ok", "issues": []},
+            }
+            with patch("metal_dataset.workflow.download_article_figures", return_value=([], None)):
+                first = run_directory(callbacks=callbacks, **args)[0]
+            self.assertEqual(first["status"], "completed")
+            output = Path(first["output_path"])
+            doi = "10.9999/steel.001"
+            self.assertEqual(json.loads(output.read_text(encoding="utf-8"))["doi"], doi)
+            # Reproduce pre-fix caches, keeping the original XML hash and lifecycle state.
+            cache = db / "converted_json/plain.json"
+            article = json.loads(cache.read_text(encoding="utf-8"))
+            del article["doi"]
+            cache.write_text(json.dumps(article), encoding="utf-8")
+            state = db / "states/plain.state.json"
+            legacy = json.loads(state.read_text(encoding="utf-8").replace(doi, "plain"))
+            legacy["id_source"] = "filename"
+            state.write_text(json.dumps(legacy), encoding="utf-8")
+            output.write_text(output.read_text(encoding="utf-8").replace(doi, "plain"), encoding="utf-8")
+            with patch("metal_dataset.workflow.download_article_figures") as download:
+                resumed = run_directory(callbacks={}, **args)[0]
+            self.assertTrue(resumed["skipped_completed"])
+            self.assertEqual(resumed["article_id"], doi)
+            download.assert_not_called()
+            self.assertEqual(json.loads(cache.read_text(encoding="utf-8"))["doi"], doi)
+            saved = json.loads(state.read_text(encoding="utf-8"))
+            self.assertEqual(saved["id_source"], "doi")
+            self.assertEqual(saved["attempts"], legacy["attempts"])
+            self.assertEqual(saved["article_plan"]["records"][0]["doi"], doi)
+            entry = saved["records"]["record_0001"]
+            self.assertEqual(entry["record_plan"]["doi"], doi)
+            self.assertEqual(entry["stages"]["principle_analysis"]["result"]["complete_entry"]["doi"], doi)
+            self.assertEqual(entry["result"]["doi"], doi)
+            row = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual((row["article_id"], row["doi"]), (doi, doi))
 
 
 class AdapterBudgetTests(unittest.TestCase):
@@ -761,6 +847,11 @@ class ExtractionWorkflowTests(unittest.TestCase):
 
             self.assertEqual(summaries[0]["status"], "completed")
             self.assertEqual(summaries[0]["record_status_counts"], {"qualified": 1})
+
+            # No DOI was supplied by this JSON source, even though the G1 stub returned one.
+            row = json.loads(Path(summaries[0]["output_path"]).read_text(encoding="utf-8"))
+            self.assertEqual(row["article_id"], "sample_steel")
+            self.assertIsNone(row["doi"])
 
 
 if __name__ == "__main__":

@@ -52,6 +52,22 @@ def _figure_manifest_hash(figures: list[dict[str, Any]]) -> str:
     ).hexdigest()
 
 
+def _refresh_identifiers(state: dict[str, Any], article_id: str, doi: str | None) -> None:
+    """Correct legacy identifiers in cached records without rerunning agents."""
+    for row in (state.get("article_plan") or {}).get("records", []):
+        row["doi"] = doi
+    for record in state.get("records", {}).values():
+        if isinstance(record.get("record_plan"), dict):
+            record["record_plan"]["doi"] = doi
+        for stage in record.get("stages", {}).values():
+            entry = (stage.get("result") or {}).get("complete_entry")
+            if isinstance(entry, dict):
+                entry["doi"] = doi
+        result = record.get("result")
+        if isinstance(result, dict):
+            result.update(article_id=article_id, doi=doi)
+
+
 class FileDatabase:
     """A file-backed database for source files, article state, deferred figures, and JSONL rows."""
 
@@ -104,6 +120,7 @@ class FileDatabase:
         manual_review_path = self.manual_review_dir / relative.with_suffix(".jsonl")
         state_path = self.states_dir / relative.with_suffix(".state.json")
         article_id, id_source = build_article_id(article_input["article"], str(source_path))
+        doi = article_id if id_source == "doi" else None
         figures = deepcopy(article_input.get("figures", []))
         figure_error = deepcopy(article_input.get("figure_error"))
 
@@ -166,6 +183,8 @@ class FileDatabase:
                 _atomic_write_text(manual_review_path, "")
             else:
                 state = old_state
+                if not load_error and (state.get("id_source") != "doi" or state.get("article_id") != article_id):
+                    _refresh_identifiers(state, article_id, doi)
                 figures_changed = state.get("figure_manifest_sha256") != figure_manifest_sha256
                 if figures_changed and state.get("figure_manifest_sha256") is not None:
                     # New downloads/captions require refreshing image association
@@ -201,6 +220,7 @@ class FileDatabase:
 
         return {
             "article_id": article_id,
+            "doi": doi,
             "id_source": id_source,
             "relative_path": relative.as_posix(),
             "source_path": str(source_path),

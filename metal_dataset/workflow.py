@@ -52,6 +52,15 @@ from metal_dataset.xml_ingest import download_article_figures, iter_xml_article_
 
 _PROGRESS_LOCK = Lock()
 
+# Normal terminal outcomes are safe to resume and do not fail a CLI batch.
+SUCCESSFUL_ARTICLE_STATUSES = frozenset({
+    "completed",
+    "manual_review",
+    "screened_out_non_metal",
+    "screened_out_non_steel",
+    "screened_out_no_valid_steel_records",
+})
+
 # Agent 4 issue taxonomy. Values are persisted and therefore stay stable and
 # English-only so repair routing remains deterministic.
 _ISSUE_CATEGORY_TO_STAGE = {
@@ -362,24 +371,14 @@ def build_principle_graph(callbacks: AgentCallbacks, database: FileDatabase):
             callback_name="principle_analyst",
             payload=_stage_payload(state, "principle_analysis"),
         )
-        entry = result.get("complete_entry") if isinstance(result, dict) else None
-        if not isinstance(entry, dict) and isinstance(result, dict):
-            entry = result.get("record")
-        if not isinstance(entry, dict) and isinstance(result, dict):
-            entry = result
-        if error is None and not isinstance(entry, dict):
+        if error is None and not isinstance(result, dict):
             error = _safe_error(
                 ValueError("principle_analyst must return a complete_entry object.")
             )
             database.save_stage_error(
                 state["state_path"], state["record_id"], "principle_analysis", error
             )
-        if not isinstance(entry, dict):
-            entry = deepcopy(state["base_record"])
-        else:
-            entry = {**deepcopy(state["base_record"]), **deepcopy(entry)}
-        entry = normalize_record_shape(entry)
-        entry["record_id"] = state["record_id"]
+        entry = _complete_entry(result, state["base_record"], state["record_id"])
         return {"complete_entry": entry, "principle_error": error}
 
     builder = StateGraph(RecordState, output_schema=PrincipleStageOutput)
@@ -545,7 +544,7 @@ def run_directory(
     verification_futures: dict[Future[Any], dict[str, Any]] = {}
     article_trackers: dict[str, dict[str, Any]] = {}
     finished_article_paths: set[str] = set()
-    status_counts = {"ok": 0, "skip": 0, "fail": 0}
+    status_counts = {"ok": 0, "skip": 0, "review": 0, "fail": 0}
     article_slots = BoundedSemaphore(max(1, batch_size))
     progress_bar = tqdm(
         ascii=" #",
@@ -738,13 +737,16 @@ def run_directory(
         finished_article_paths.add(relative_path)
         if status == "completed":
             status_counts["ok"] += 1
-        elif status.startswith("screened_out"):
+        elif status == "manual_review":
+            status_counts["review"] += 1
+        elif status in SUCCESSFUL_ARTICLE_STATUSES:
             status_counts["skip"] += 1
         else:
             status_counts["fail"] += 1
         progress_bar.set_postfix(
             ok=status_counts["ok"],
             skip=status_counts["skip"],
+            review=status_counts["review"],
             fail=status_counts["fail"],
             last=status,
             refresh=False,
@@ -1487,16 +1489,9 @@ def run_directory(
                     update_article_progress(job, screened_status)
                     return
 
-                terminal_statuses = {
-                    "completed",
-                    "manual_review",
-                    "screened_out_non_metal",
-                    "screened_out_non_steel",
-                    "screened_out_no_valid_steel_records",
-                }
-                if failed_article_policy == "skip":
-                    terminal_statuses.add("failed")
-                if state.get("status") in terminal_statuses:
+                if state.get("status") in SUCCESSFUL_ARTICLE_STATUSES or (
+                    failed_article_policy == "skip" and state.get("status") == "failed"
+                ):
                     checkpoint_status = str(state["status"])
                     _progress(job["article_id"], "article", f"skipped_{checkpoint_status}_checkpoint")
                     summaries.append(_summary(state, skipped=True))
@@ -1601,7 +1596,7 @@ def _extract_base_plan(
             }
         )
         plan = _normalize_base_extraction(
-            extracted.get("base_extraction"), job["article_id"]
+            extracted.get("base_extraction"), job["doi"]
         )
         database.save_plan(job["state_path"], plan)
         _progress(
@@ -1650,7 +1645,7 @@ def _repair_base_record(context: dict[str, Any], base_graph: Any) -> dict[str, A
             "repair_feedback": repair_feedback,
         }
     )
-    plan = _normalize_base_extraction(extracted.get("base_extraction"), job["article_id"])
+    plan = _normalize_base_extraction(extracted.get("base_extraction"), job["doi"])
     target_order = int(context.get("record_order", 1))
     candidates = plan.get("records", [])
     if target_order > 0 and target_order <= len(candidates):
@@ -1702,11 +1697,12 @@ def _complete_entry(
     else:
         entry = {**deepcopy(base_record), **deepcopy(entry)}
     entry = normalize_record_shape(entry)
+    entry["doi"] = base_record.get("doi")
     entry["record_id"] = record_id
     return entry
 
 
-def _normalize_base_extraction(value: Any, article_id: str) -> dict[str, Any]:
+def _normalize_base_extraction(value: Any, doi: str | None) -> dict[str, Any]:
     """Assign stable row IDs and normalize every record to the canonical shape."""
     result = as_agent_result(value, "main_agent")
     raw_records = result.get("records")
@@ -1731,7 +1727,7 @@ def _normalize_base_extraction(value: Any, article_id: str) -> dict[str, Any]:
     records: list[dict[str, Any]] = []
     for index, raw in enumerate(accepted, start=1):
         record = normalize_record_shape(raw)
-        record["doi"] = article_id
+        record["doi"] = doi
         record["record_id"] = f"record_{index:04d}"
         records.append(record)
     plan = {
@@ -1764,7 +1760,7 @@ def _save_article_failure(
 ) -> None:
     row = normalize_final_record(
         {
-            "doi": job.get("article_id"),
+            "doi": job.get("doi"),
             "schema_version": RECORD_SCHEMA_VERSION,
             "article_id": job["article_id"],
             "record_id": record_id,

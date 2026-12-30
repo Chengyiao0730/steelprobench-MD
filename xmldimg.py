@@ -23,6 +23,8 @@ import re
 import time
 import xml.etree.ElementTree as ET
 
+from tools.article_doi import extract_article_doi
+
 try:
     from PIL import Image as _PILImage
 except Exception:
@@ -104,18 +106,7 @@ def caption_text(element):
 
 
 def get_doi(root, fallback_name):
-    core = root.find("./{*}coredata")
-    if core is not None:
-        el = core.find("prism:doi", NS)
-        if el is not None and el.text:
-            return el.text.strip()
-    for el in root.findall(".//prism:doi", NS):
-        if el.text:
-            return el.text.strip()
-    for el in root.findall(".//{*}article-id"):
-        if (el.get("pub-id-type") or "").strip().lower() == "doi" and el.text:
-            return el.text.strip()
-    return fallback_name
+    return extract_article_doi(root) or fallback_name
 
 
 def _get_pmcid(root):

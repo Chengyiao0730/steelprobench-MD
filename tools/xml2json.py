@@ -9,6 +9,11 @@ import os
 from pathlib import Path
 from lxml import etree
 
+if __name__ == "__main__" and not __package__:
+    from article_doi import extract_article_doi
+else:
+    from tools.article_doi import extract_article_doi
+
 
 # Default directories when executed directly without CLI arguments
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -338,7 +343,7 @@ def build_predata(sections_tree):
 def process_xml_file(xml_path, output_dir):
     """Parse one Elsevier or JATS XML file and write its structured JSON output."""
     try:
-        with open(xml_path, 'r', encoding='utf-8') as f:
+        with open(xml_path, 'r', encoding='utf-8-sig') as f:
             content = f.read().strip()
 
         if not content or not content.startswith('<'):
@@ -358,22 +363,17 @@ def process_xml_file(xml_path, output_dir):
         if _is_jats_xml(root):
             _, _, sections_tree = _extract_jats_sections_and_meta(root)
             tables = _extract_jats_tables(root)
-            predata = build_predata(sections_tree)
-            result = {
-                "sections_tree": sections_tree,
-                "tables": tables,
-                "predata": predata,
-            }
         else:
             top_sections = get_top_level_sections(root)
             sections_tree = [extract_section_tree(sec) for sec in top_sections]
             tables = extract_tables(root)
-            predata = build_predata(sections_tree)
-            result = {
-                "sections_tree": sections_tree,
-                "tables": tables,
-                "predata": predata,
-            }
+        predata = build_predata(sections_tree)
+        result = {
+            "doi": extract_article_doi(root),
+            "sections_tree": sections_tree,
+            "tables": tables,
+            "predata": predata,
+        }
 
         base_name = os.path.splitext(os.path.basename(xml_path))[0]
         output_path = os.path.join(output_dir, base_name + ".json")

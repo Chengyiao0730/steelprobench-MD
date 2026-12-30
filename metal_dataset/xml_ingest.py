@@ -6,6 +6,7 @@ import importlib.util
 import json
 import re
 import sys
+import tempfile
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
 from threading import RLock
@@ -17,6 +18,7 @@ from metal_dataset.scope_filter import screen_article
 
 _CONVERTER_CACHE: dict[Path, Any] = {}
 _MODULE_LOAD_LOCK = RLock()
+_BUNDLED_CONVERTER = Path(__file__).resolve().parents[1] / "tools" / "xml2json.py"
 
 
 def iter_xml_article_batches(
@@ -148,14 +150,17 @@ def _prepare_xml_text_only(
     article: dict[str, Any] = {}
     load_error: dict[str, str] | None = None
     try:
-        # Reuse existing converted JSON when present and non-empty to speed up resumes
-        if not (json_path.is_file() and json_path.stat().st_size > 0):
-            _convert_xml(xml_path, json_path, converter_script)
-        with json_path.open("r", encoding="utf-8") as stream:
-            converted = json.load(stream)
-        if not isinstance(converted, dict):
-            raise TypeError("Converted JSON root must be an object.")
-        article = converted
+        # Old bundled conversions omitted the DOI key. A present null is a
+        # genuine missing DOI and must not trigger conversion on every resume.
+        bundled = Path(converter_script).resolve() == _BUNDLED_CONVERTER
+        refresh = not json_path.is_file() or json_path.stat().st_size == 0
+        if not refresh:
+            article = _read_converted(json_path)
+            refresh = bundled and (
+                "doi" not in article or xml_path.stat().st_mtime_ns > json_path.stat().st_mtime_ns
+            )
+        if refresh:
+            article = _convert_xml(xml_path, json_path, converter_script)
         screening = screen_article(
             article,
             enabled=screening_enabled,
@@ -207,19 +212,33 @@ def _failed_article_input(
     }
 
 
-def _convert_xml(xml_path: Path, output_path: Path, converter_script: str | Path) -> None:
+def _read_converted(path: Path) -> dict[str, Any]:
+    with path.open("r", encoding="utf-8") as stream:
+        article = json.load(stream)
+    if not isinstance(article, dict):
+        raise TypeError("Converted JSON root must be an object.")
+    return article
+
+
+def _convert_xml(xml_path: Path, output_path: Path, converter_script: str | Path) -> dict[str, Any]:
     converter = _load_module(Path(converter_script), "metal_dataset_xml2json")
     process_xml_file = getattr(converter, "process_xml_file", None)
     if not callable(process_xml_file):
         raise TypeError("xml2json module must expose process_xml_file(xml_path, output_dir).")
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.unlink(missing_ok=True)
     # Suppress converter stdout in worker threads; emit ASCII-safe progress instead.
     converter.print = lambda *_args, **_kwargs: None
-    process_xml_file(str(xml_path), str(output_path.parent))
-    if not output_path.is_file():
-        raise RuntimeError(f"xml2json did not create the expected file: {output_path.name}")
+    # A failed refresh must neither delete the last good file nor reuse it as
+    # if the conversion had succeeded.
+    with tempfile.TemporaryDirectory(dir=output_path.parent) as tmp:
+        process_xml_file(str(xml_path), tmp)
+        generated = Path(tmp) / output_path.name
+        if not generated.is_file():
+            raise RuntimeError(f"xml2json did not create the expected file: {output_path.name}")
+        article = _read_converted(generated)
+        generated.replace(output_path)
     print(f"[xml] converted source={xml_path.name} json={output_path.name}", flush=True)
+    return article
 
 
 def _load_module(path: Path, module_name: str) -> Any:
